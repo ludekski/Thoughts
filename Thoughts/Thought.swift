@@ -1,0 +1,14 @@
+//
+//  Thought.swift
+//  Thoughts
+//
+//  Created by GLM on 12/29/26.
+//
+import Foundation
+
+/// A single captured thought.
+/// Slice 1: in-memory only — no persistence yet.
+struct Thought: Identifiable, Hashable {
+    let id = UUID()
+    let text: String
+}
