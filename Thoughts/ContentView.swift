@@ -130,7 +130,7 @@ struct ContentView: View {
 
     /// Empty-state hint, centered. Not tappable, so taps reach the canvas.
     private var hint: some View {
-        Text("Tap anywhere to capture a thought.")
+        Text("Tap anywhere to capture a thought")
             .font(.callout)
             .foregroundColor(.secondary)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -149,7 +149,6 @@ struct ContentView: View {
     }
 
     private func composerScreenPoint(in size: CGSize, safeArea: EdgeInsets) -> CGPoint {
-        // Project canvas coordinates into UIScrollView viewport coordinates.
         let rawX = (pendingPosition.x * viewport.zoomScale) - viewport.contentOffset.x
         let rawY = (pendingPosition.y * viewport.zoomScale) - viewport.contentOffset.y
 
@@ -235,7 +234,7 @@ private struct ZoomableCanvasView: UIViewRepresentable {
     }
 
     func makeUIView(context: Context) -> UIScrollView {
-        let scrollView = UIScrollView()
+        let scrollView = CenteringScrollView()
         scrollView.delegate = context.coordinator
         scrollView.minimumZoomScale = 0.35
         scrollView.maximumZoomScale = 3.0
@@ -259,6 +258,9 @@ private struct ZoomableCanvasView: UIViewRepresentable {
 
         context.coordinator.scrollView = scrollView
         context.coordinator.containerView = container
+        scrollView.onLayout = { [weak coordinator = context.coordinator] sv in
+            coordinator?.handleScrollViewLayout(sv)
+        }
         context.coordinator.syncThoughts(thoughts)
 
         return scrollView
@@ -274,13 +276,23 @@ private struct ZoomableCanvasView: UIViewRepresentable {
         }
     }
 
+    private final class CenteringScrollView: UIScrollView {
+        var onLayout: ((UIScrollView) -> Void)?
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            onLayout?(self)
+        }
+    }
+
     final class Coordinator: NSObject, UIScrollViewDelegate {
         var parent: ZoomableCanvasView
         weak var scrollView: UIScrollView?
         weak var containerView: CanvasContainerView?
         var lastCenterRequestID = 0
 
-        private var hasCenteredInitially = false
+        private var needsInitialCenter = true
+        private var userHasInteracted = false
         private var bubbleViews: [UUID: ThoughtBubbleView] = [:]
 
         init(parent: ZoomableCanvasView) {
@@ -291,6 +303,16 @@ private struct ZoomableCanvasView: UIViewRepresentable {
             containerView
         }
 
+        func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+            userHasInteracted = true
+            needsInitialCenter = false
+        }
+
+        func scrollViewWillBeginZooming(_ scrollView: UIScrollView, with view: UIView?) {
+            userHasInteracted = true
+            needsInitialCenter = false
+        }
+
         func scrollViewDidScroll(_ scrollView: UIScrollView) {
             emitViewport(scrollView)
         }
@@ -299,14 +321,36 @@ private struct ZoomableCanvasView: UIViewRepresentable {
             emitViewport(scrollView)
         }
 
-        func scrollViewDidLayoutSubviews(_ scrollView: UIScrollView) {
+        func handleScrollViewLayout(_ scrollView: UIScrollView) {
             guard scrollView.bounds.size != .zero else { return }
-            if !hasCenteredInitially {
-                hasCenteredInitially = true
-                centerCanvas(animated: false)
-            } else {
-                emitViewport(scrollView)
+
+            if needsInitialCenter && !userHasInteracted {
+                let target = centeredOffset(for: scrollView)
+                if scrollView.zoomScale != 1.0 {
+                    scrollView.zoomScale = 1.0
+                }
+                if hypot(scrollView.contentOffset.x - target.x, scrollView.contentOffset.y - target.y) > 0.5 {
+                    scrollView.contentOffset = target
+                }
+                DispatchQueue.main.async { [weak self, weak scrollView] in
+                    guard let self, let scrollView, self.needsInitialCenter, !self.userHasInteracted else { return }
+                    let settled = self.centeredOffset(for: scrollView)
+                    if hypot(scrollView.contentOffset.x - settled.x, scrollView.contentOffset.y - settled.y) <= 0.5 {
+                        self.needsInitialCenter = false
+                    } else {
+                        scrollView.contentOffset = settled
+                    }
+                    self.emitViewport(scrollView)
+                }
             }
+
+            emitViewport(scrollView)
+        }
+
+        private func centeredOffset(for scrollView: UIScrollView) -> CGPoint {
+            let offsetX = max(0, (parent.canvasSize.width - scrollView.bounds.width) / 2)
+            let offsetY = max(0, (parent.canvasSize.height - scrollView.bounds.height) / 2)
+            return CGPoint(x: offsetX, y: offsetY)
         }
 
         private func emitViewport(_ scrollView: UIScrollView) {
@@ -320,11 +364,21 @@ private struct ZoomableCanvasView: UIViewRepresentable {
 
         func centerCanvas(animated: Bool) {
             guard let scrollView else { return }
-            scrollView.setZoomScale(1.0, animated: false)
-            let offsetX = max(0, (parent.canvasSize.width - scrollView.bounds.width) / 2)
-            let offsetY = max(0, (parent.canvasSize.height - scrollView.bounds.height) / 2)
-            scrollView.setContentOffset(CGPoint(x: offsetX, y: offsetY), animated: animated)
-            emitViewport(scrollView)
+            needsInitialCenter = false
+            let targetOffset = centeredOffset(for: scrollView)
+
+            if animated {
+                UIView.animate(withDuration: 0.25, delay: 0, options: [.curveEaseOut]) {
+                    scrollView.zoomScale = 1.0
+                    scrollView.contentOffset = targetOffset
+                } completion: { _ in
+                    self.emitViewport(scrollView)
+                }
+            } else {
+                scrollView.zoomScale = 1.0
+                scrollView.contentOffset = targetOffset
+                emitViewport(scrollView)
+            }
         }
 
         @objc func handleCanvasTap(_ gesture: UITapGestureRecognizer) {
