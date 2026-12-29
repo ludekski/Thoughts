@@ -12,8 +12,8 @@ CONFIG="${1:-Release}"
 SCHEME="Thoughts"
 PROJECT="Thoughts.xcodeproj"
 APP_NAME="Thoughts"
-DERIVED_DATA="DerivedData"
 DIST="build"
+DERIVED_DATA="${DIST}/DerivedData"
 
 echo "==> Checking prerequisites"
 command -v xcodebuild >/dev/null 2>&1 \
@@ -50,7 +50,12 @@ xcodebuild \
 APP="${DERIVED_DATA}/Build/Products/${CONFIG}-iphoneos/${APP_NAME}.app"
 [ -d "$APP" ] || { echo "error: built app not found at $APP"; exit 1; }
 
-rm -rf "$DIST"
+# Only clean packaging outputs and staging dirs so build/DerivedData survives.
+rm -rf \
+  "$DIST/stage-ipa" \
+  "$DIST/stage-tipa" \
+  "$DIST/${APP_NAME}.ipa" \
+  "$DIST/${APP_NAME}.tipa"
 mkdir -p "$DIST"
 
 echo "==> Packaging unsigned .ipa"

@@ -2,7 +2,7 @@
 //  Thought.swift
 //  Thoughts
 //
-//  Created by GLM on 12/29/26.
+//  Created by GLM & Gemini on 12/29/26.
 //
 import Foundation
 
@@ -10,5 +10,6 @@ import Foundation
 /// Slice 1: in-memory only — no persistence yet.
 struct Thought: Identifiable, Hashable {
     let id = UUID()
-    let text: String
+    var text: String
+    var position: CGPoint // in canvas/world coordinates
 }
