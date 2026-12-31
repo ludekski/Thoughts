@@ -704,6 +704,14 @@ private struct ZoomableCanvasView: UIViewRepresentable {
             for bubble in bubbleViews.values {
                 bubble.updateContentScale(rasterScale, zoomScale: scale)
             }
+            DispatchQueue.main.async { [weak self, weak scrollView] in
+                guard let self, let scrollView else { return }
+                let settledScale = scrollView.zoomScale
+                let settledRasterScale = settledScale * self.effectiveScreenScale(for: scrollView)
+                for bubble in self.bubbleViews.values {
+                    bubble.updateContentScale(settledRasterScale, zoomScale: settledScale)
+                }
+            }
             updateIndicator(scrollView)
             emitViewport(scrollView)
         }
@@ -1043,10 +1051,14 @@ private final class ThoughtBubbleView: UIView, UIContextMenuInteractionDelegate,
     private var isTracingSealOnHold = false
     private var currentZoomScale: CGFloat = 1.0
     private var lastAppliedContentScale: CGFloat = 1.0
-    private var textContentFrame: CGRect = .zero
 
     private let label = UILabel()
-    private let textView = UITextView()
+    private let textView: UITextView = {
+        if #available(iOS 16.0, *) {
+            return UITextView(usingTextLayoutManager: false)
+        }
+        return UITextView()
+    }()
     private let sealBorderLayer = CAShapeLayer()
     private var dragStartCenter: CGPoint = .zero
     private var tapGestureRecognizer: UITapGestureRecognizer?
@@ -1243,9 +1255,10 @@ private final class ThoughtBubbleView: UIView, UIContextMenuInteractionDelegate,
             width: width - horizontalPadding,
             height: height - verticalPadding
         )
-        textContentFrame = contentFrame
         label.frame = contentFrame
-        applyEditTextSharpness()
+        textView.transform = .identity
+        textView.layer.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+        textView.frame = contentFrame
         center = preservedCenter
         updateSealLineWidth()
     }
@@ -1304,65 +1317,32 @@ private final class ThoughtBubbleView: UIView, UIContextMenuInteractionDelegate,
         if let zoomScale {
             currentZoomScale = max(0.01, zoomScale)
         }
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
         contentScaleFactor = clampedScale
         layer.contentsScale = clampedScale
         label.contentScaleFactor = clampedScale
+        label.layer.contentsScale = clampedScale
         sealBorderLayer.contentsScale = clampedScale
-        updateSealLineWidth()
-
-        applyScaleRecursive(to: label, scale: clampedScale)
-        for subview in subviews where subview !== textView && subview !== label {
+        applyScaleRecursive(to: textView, scale: clampedScale)
+        for subview in subviews where subview !== label && subview !== textView {
             applyScaleRecursive(to: subview, scale: clampedScale)
         }
-        applyEditTextSharpness()
+        CATransaction.commit()
+
+        updateSealLineWidth()
+
+        if isEditingInPlace {
+            let fullRange = NSRange(location: 0, length: (textView.text as NSString).length)
+            textView.layoutManager.invalidateDisplay(forCharacterRange: fullRange)
+            textView.setNeedsDisplay()
+        }
         setNeedsDisplay()
     }
 
     private var preferredBodyFont: UIFont {
         UIFont.preferredFont(forTextStyle: .body)
-    }
-
-    private func applyEditTextSharpness() {
-        guard isEditingInPlace, !textContentFrame.isEmpty else {
-            textView.layer.anchorPoint = CGPoint(x: 0.5, y: 0.5)
-            textView.transform = .identity
-            textView.font = preferredBodyFont
-            textView.textContainerInset = .zero
-            textView.frame = textContentFrame
-            applyScaleRecursive(to: textView, scale: lastAppliedContentScale)
-            return
-        }
-
-        let zoom = max(currentZoomScale, 0.01)
-        let scale = max(1.0, zoom)
-        let baseFont = preferredBodyFont
-
-        if scale > 1.01 {
-            textView.layer.anchorPoint = .zero
-            textView.transform = .identity
-            textView.font = UIFont(descriptor: baseFont.fontDescriptor, size: baseFont.pointSize * scale)
-            textView.textContainerInset = .zero
-            textView.bounds = CGRect(
-                origin: .zero,
-                size: CGSize(
-                    width: textContentFrame.width * scale,
-                    height: textContentFrame.height * scale
-                )
-            )
-            textView.layer.position = textContentFrame.origin
-            textView.transform = CGAffineTransform(scaleX: 1.0 / scale, y: 1.0 / scale)
-
-            let screenScale = max(1.0, lastAppliedContentScale / max(currentZoomScale, 0.01))
-            applyScaleRecursive(to: textView, scale: screenScale)
-        } else {
-            textView.layer.anchorPoint = CGPoint(x: 0.5, y: 0.5)
-            textView.transform = .identity
-            textView.font = baseFont
-            textView.textContainerInset = .zero
-            textView.frame = textContentFrame
-            applyScaleRecursive(to: textView, scale: lastAppliedContentScale)
-        }
-        textView.setNeedsLayout()
     }
 
     private func applyScaleRecursive(to view: UIView, scale: CGFloat) {
