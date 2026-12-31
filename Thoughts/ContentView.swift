@@ -1324,31 +1324,42 @@ private final class ThoughtBubbleView: UIView, UIContextMenuInteractionDelegate,
 
     private func applyEditTextSharpness() {
         guard isEditingInPlace, !textContentFrame.isEmpty else {
-            textView.font = preferredBodyFont
-            textView.frame = textContentFrame
+            textView.layer.anchorPoint = CGPoint(x: 0.5, y: 0.5)
             textView.transform = .identity
+            textView.font = preferredBodyFont
+            textView.textContainerInset = .zero
+            textView.frame = textContentFrame
             applyScaleRecursive(to: textView, scale: lastAppliedContentScale)
             return
         }
 
         let zoom = max(currentZoomScale, 0.01)
-        let factor = max(1.0, zoom)
-        if factor > 1.01 {
-            let baseFont = preferredBodyFont
-            textView.font = UIFont(descriptor: baseFont.fontDescriptor, size: baseFont.pointSize * factor)
-            let scaledSize = CGSize(
-                width: textContentFrame.width * factor,
-                height: textContentFrame.height * factor
+        let scale = max(1.0, zoom)
+        let baseFont = preferredBodyFont
+
+        if scale > 1.01 {
+            textView.layer.anchorPoint = .zero
+            textView.transform = .identity
+            textView.font = UIFont(descriptor: baseFont.fontDescriptor, size: baseFont.pointSize * scale)
+            textView.textContainerInset = .zero
+            textView.bounds = CGRect(
+                origin: .zero,
+                size: CGSize(
+                    width: textContentFrame.width * scale,
+                    height: textContentFrame.height * scale
+                )
             )
-            textView.bounds = CGRect(origin: .zero, size: scaledSize)
-            textView.transform = CGAffineTransform(scaleX: 1.0 / factor, y: 1.0 / factor)
-            textView.center = CGPoint(x: textContentFrame.midX, y: textContentFrame.midY)
+            textView.layer.position = textContentFrame.origin
+            textView.transform = CGAffineTransform(scaleX: 1.0 / scale, y: 1.0 / scale)
+
             let screenScale = max(1.0, lastAppliedContentScale / max(currentZoomScale, 0.01))
             applyScaleRecursive(to: textView, scale: screenScale)
         } else {
-            textView.font = preferredBodyFont
-            textView.frame = textContentFrame
+            textView.layer.anchorPoint = CGPoint(x: 0.5, y: 0.5)
             textView.transform = .identity
+            textView.font = baseFont
+            textView.textContainerInset = .zero
+            textView.frame = textContentFrame
             applyScaleRecursive(to: textView, scale: lastAppliedContentScale)
         }
         textView.setNeedsLayout()
