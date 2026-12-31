@@ -14,6 +14,10 @@ private struct CanvasViewport: Equatable {
     var zoomScale: CGFloat = 1.0
 }
 
+private final class BubbleIndicatorController {
+    weak var view: BubbleIndicatorView?
+}
+
 /// Freeform zoomable canvas for Thoughts.
 /// - Pinch to zoom, drag to pan across a centered world container.
 /// - Tap empty canvas to open the inline composer at that canvas point.
@@ -31,6 +35,7 @@ struct ContentView: View {
     @State private var keyboardHeight: CGFloat = 0
     @State private var centerRequestID = 0
     @State private var saveTask: Task<Void, Never>?
+    @State private var indicatorController = BubbleIndicatorController()
     @FocusState private var draftFieldFocused: Bool
 
     private let canvasSize = CGSize(width: 4000, height: 4000)
@@ -45,6 +50,7 @@ struct ContentView: View {
                     thoughts: $thoughts,
                     canvasSize: canvasSize,
                     centerRequestID: centerRequestID,
+                    indicatorController: indicatorController,
                     onViewportChange: { newViewport in
                         viewport = newViewport
                     },
@@ -108,18 +114,17 @@ struct ContentView: View {
     }
 
     private var topHUD: some View {
-        Button {
-            centerRequestID += 1
-        } label: {
-            Text("\(Int(round(viewport.zoomScale * 100)))%")
-                .font(.caption.monospacedDigit())
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(Capsule().fill(Color(uiColor: .secondarySystemBackground)))
-        }
-        .buttonStyle(.plain)
-        .padding(.horizontal, 16)
-        .padding(.top, 8)
+        BubbleIndicatorRepresentable(
+            controller: indicatorController,
+            zoomScale: viewport.zoomScale,
+            onTap: {
+                centerRequestID += 1
+            }
+        )
+        .frame(width: 60, height: 60)
+        .accessibilityLabel("Zoom \(Int(round(viewport.zoomScale * 100))) percent. Tap to center canvas.")
+        .padding(.horizontal, 12)
+        .padding(.top, 4)
     }
 
     /// Inline composer anchored near the tapped canvas location.
@@ -245,12 +250,249 @@ struct ContentView: View {
     }
 }
 
+// MARK: - Vector Bubble Indicator
+
+private struct BubbleIndicatorRepresentable: UIViewRepresentable {
+    let controller: BubbleIndicatorController
+    let zoomScale: CGFloat
+    let onTap: () -> Void
+
+    func makeUIView(context: Context) -> BubbleIndicatorView {
+        let view = BubbleIndicatorView()
+        view.onTap = onTap
+        controller.view = view
+        return view
+    }
+
+    func updateUIView(_ uiView: BubbleIndicatorView, context: Context) {
+        controller.view = uiView
+        uiView.onTap = onTap
+        uiView.setZoomScale(zoomScale)
+    }
+}
+
+private final class BubbleIndicatorView: UIView {
+    var onTap: (() -> Void)?
+
+    private let baseDiameter: CGFloat = 36
+    private let sphereLayer = CALayer()
+    private let glassGradientLayer = CAGradientLayer()
+    private let outlineLayer = CAShapeLayer()
+    private let highlightLayer = CAShapeLayer()
+
+    private var currentZoomScale: CGFloat = 1.0
+    private var normalizedOffset: CGPoint = .zero
+    private var smoothedAngle: CGFloat = -CGFloat.pi * 0.75
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        isOpaque = false
+
+        setupLayers()
+        applyColors()
+
+        let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap))
+        addGestureRecognizer(tap)
+
+        if #available(iOS 17.0, *) {
+            registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: Self, _) in
+                self.applyColors()
+            }
+        }
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    @available(iOS, introduced: 13.0, deprecated: 17.0, message: "Use registerForTraitChanges on iOS 17+")
+    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        if traitCollection.hasDifferentColorAppearance(comparedTo: previousTraitCollection) {
+            applyColors()
+        }
+    }
+
+    private func setupLayers() {
+        sphereLayer.masksToBounds = false
+        layer.addSublayer(sphereLayer)
+
+        glassGradientLayer.type = .radial
+        glassGradientLayer.startPoint = CGPoint(x: 0.5, y: 0.5)
+        glassGradientLayer.endPoint = CGPoint(x: 1.0, y: 1.0)
+        glassGradientLayer.cornerCurve = .continuous
+        sphereLayer.addSublayer(glassGradientLayer)
+
+        outlineLayer.fillColor = UIColor.clear.cgColor
+        outlineLayer.lineWidth = 2.4
+        outlineLayer.lineCap = .round
+        sphereLayer.addSublayer(outlineLayer)
+
+        highlightLayer.fillColor = UIColor.clear.cgColor
+        highlightLayer.lineCap = .round
+        highlightLayer.lineJoin = .round
+        sphereLayer.addSublayer(highlightLayer)
+    }
+
+    private func applyColors() {
+        let labelColor = UIColor.label.resolvedColor(with: traitCollection)
+
+        outlineLayer.strokeColor = labelColor.withAlphaComponent(0.88).cgColor
+        highlightLayer.strokeColor = labelColor.withAlphaComponent(0.92).cgColor
+
+        let topLight = UIColor.systemBackground.resolvedColor(with: traitCollection).withAlphaComponent(0.55).cgColor
+        let midGlass = UIColor.secondarySystemBackground.resolvedColor(with: traitCollection).withAlphaComponent(0.28).cgColor
+        let edgeShade = labelColor.withAlphaComponent(0.10).cgColor
+        glassGradientLayer.colors = [topLight, midGlass, edgeShade]
+        glassGradientLayer.locations = [0.0, 0.55, 1.0]
+
+        sphereLayer.shadowColor = labelColor.cgColor
+        sphereLayer.shadowOpacity = 0.14
+        sphereLayer.shadowRadius = 5
+    }
+
+    func setZoomScale(_ scale: CGFloat) {
+        currentZoomScale = max(0.01, scale)
+        updateAppearance()
+    }
+
+    func update(zoomScale: CGFloat, contentOffset: CGPoint, viewportSize: CGSize, contentSize: CGSize) {
+        currentZoomScale = max(0.01, zoomScale)
+
+        guard viewportSize.width > 0, viewportSize.height > 0, contentSize.width > 0, contentSize.height > 0 else {
+            normalizedOffset = .zero
+            updateAppearance()
+            return
+        }
+
+        let centerX = contentOffset.x + viewportSize.width * 0.5
+        let centerY = contentOffset.y + viewportSize.height * 0.5
+        let normX = min(max(((centerX / contentSize.width) * 2.0) - 1.0, -1.0), 1.0)
+        let normY = min(max(((centerY / contentSize.height) * 2.0) - 1.0, -1.0), 1.0)
+
+        normalizedOffset = CGPoint(x: normX, y: normY)
+        updateAppearance()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        updateAppearance()
+    }
+
+    private func shortestAngleDelta(from: CGFloat, to: CGFloat) -> CGFloat {
+        let twoPi = CGFloat.pi * 2.0
+        var delta = (to - from).truncatingRemainder(dividingBy: twoPi)
+        if delta > .pi { delta -= twoPi }
+        if delta < -.pi { delta += twoPi }
+        return delta
+    }
+
+    private func smoothstep(_ edge0: CGFloat, _ edge1: CGFloat, _ x: CGFloat) -> CGFloat {
+        let t = min(max((x - edge0) / max(0.0001, edge1 - edge0), 0.0), 1.0)
+        return t * t * (3.0 - 2.0 * t)
+    }
+
+    private func updateAppearance() {
+        guard bounds.width > 0, bounds.height > 0 else { return }
+
+        let zoomFactor = min(max(sqrt(currentZoomScale), 0.5), 1.5)
+        let diameter = baseDiameter * zoomFactor
+        let radius = diameter * 0.5
+
+        let sphereRect = CGRect(
+            x: (bounds.width - diameter) * 0.5,
+            y: (bounds.height - diameter) * 0.5,
+            width: diameter,
+            height: diameter
+        )
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+
+        sphereLayer.frame = sphereRect
+        sphereLayer.cornerRadius = radius
+        sphereLayer.shadowPath = UIBezierPath(ovalIn: CGRect(origin: .zero, size: sphereRect.size)).cgPath
+
+        // Subtle 3D tilt following canvas position.
+        var perspective = CATransform3DIdentity
+        perspective.m34 = -1.0 / 260.0
+        let tiltX = -normalizedOffset.y * 0.24
+        let tiltY = normalizedOffset.x * 0.24
+        sphereLayer.transform = CATransform3DRotate(
+            CATransform3DRotate(perspective, tiltX, 1, 0, 0),
+            tiltY,
+            0,
+            1,
+            0
+        )
+
+        glassGradientLayer.frame = CGRect(origin: .zero, size: sphereRect.size)
+        glassGradientLayer.cornerRadius = radius
+
+        let inset = outlineLayer.lineWidth * 0.5
+        outlineLayer.frame = CGRect(origin: .zero, size: sphereRect.size)
+        outlineLayer.path = UIBezierPath(
+            ovalIn: CGRect(origin: .zero, size: sphereRect.size).insetBy(dx: inset, dy: inset)
+        ).cgPath
+
+        // 0 at canvas center, 1 at corners.
+        let magnitude = min(1.0, hypot(normalizedOffset.x, normalizedOffset.y) / sqrt(2.0))
+        let morph = smoothstep(0.0, 0.85, magnitude)
+
+        if magnitude > 0.02 {
+            let targetAngle = atan2(normalizedOffset.y, normalizedOffset.x)
+            smoothedAngle += shortestAngleDelta(from: smoothedAngle, to: targetAngle) * 0.35
+        }
+
+        // Keep travel bounded inside the rim so corners never clip.
+        let maxTravel = max(0, radius * 0.24)
+        let travelCenter = CGPoint(
+            x: radius + normalizedOffset.x * maxTravel,
+            y: radius + normalizedOffset.y * maxTravel
+        )
+
+        // Single stroke: round dot at morph == 0 -> curved specular arc as morph -> 1.
+        let dotDiameter = max(5.0, radius * 0.28)
+        let arcRadius = max(0.5, radius * 0.52 * morph)
+        let arcSpan = max(0.001, CGFloat.pi * 0.44 * morph)
+        let arcCenter = CGPoint(
+            x: travelCenter.x - cos(smoothedAngle) * arcRadius * 0.45,
+            y: travelCenter.y - sin(smoothedAngle) * arcRadius * 0.45
+        )
+
+        highlightLayer.frame = CGRect(origin: .zero, size: sphereRect.size)
+        highlightLayer.lineWidth = dotDiameter + (2.4 - dotDiameter) * morph
+        highlightLayer.path = UIBezierPath(
+            arcCenter: arcCenter,
+            radius: arcRadius,
+            startAngle: smoothedAngle - arcSpan * 0.5,
+            endAngle: smoothedAngle + arcSpan * 0.5,
+            clockwise: true
+        ).cgPath
+
+        // Radial gradient & shadow move continuously with the highlight.
+        let gradX = min(max(0.5 + normalizedOffset.x * 0.26, 0.24), 0.76)
+        let gradY = min(max(0.5 + normalizedOffset.y * 0.26, 0.24), 0.76)
+        glassGradientLayer.startPoint = CGPoint(x: gradX, y: gradY)
+        sphereLayer.shadowOffset = CGSize(width: -normalizedOffset.x * 2.8, height: 2.0 - normalizedOffset.y * 2.0)
+
+        CATransaction.commit()
+    }
+
+    @objc private func handleTap() {
+        onTap?()
+    }
+}
+
 // MARK: - UIKit Zoomable Canvas
 
 private struct ZoomableCanvasView: UIViewRepresentable {
     @Binding var thoughts: [Thought]
     let canvasSize: CGSize
     let centerRequestID: Int
+    let indicatorController: BubbleIndicatorController
     let onViewportChange: (CanvasViewport) -> Void
     let onCanvasTap: (CGPoint) -> Void
     let onEditThought: (Thought) -> Void
@@ -342,11 +584,13 @@ private struct ZoomableCanvasView: UIViewRepresentable {
         }
 
         func scrollViewDidScroll(_ scrollView: UIScrollView) {
+            updateIndicator(scrollView)
             emitViewport(scrollView)
         }
 
         func scrollViewDidZoom(_ scrollView: UIScrollView) {
             currentZoomScale = scrollView.zoomScale
+            updateIndicator(scrollView)
             emitViewport(scrollView)
         }
 
@@ -356,6 +600,7 @@ private struct ZoomableCanvasView: UIViewRepresentable {
             for bubble in bubbleViews.values {
                 bubble.updateContentScale(rasterScale)
             }
+            updateIndicator(scrollView)
             emitViewport(scrollView)
         }
 
@@ -384,10 +629,12 @@ private struct ZoomableCanvasView: UIViewRepresentable {
                     } else {
                         scrollView.contentOffset = settled
                     }
+                    self.updateIndicator(scrollView)
                     self.emitViewport(scrollView)
                 }
             }
 
+            updateIndicator(scrollView)
             emitViewport(scrollView)
         }
 
@@ -395,6 +642,16 @@ private struct ZoomableCanvasView: UIViewRepresentable {
             let offsetX = max(0, (parent.canvasSize.width - scrollView.bounds.width) / 2)
             let offsetY = max(0, (parent.canvasSize.height - scrollView.bounds.height) / 2)
             return CGPoint(x: offsetX, y: offsetY)
+        }
+
+        private func updateIndicator(_ scrollView: UIScrollView) {
+            guard let indicatorView = parent.indicatorController.view else { return }
+            indicatorView.update(
+                zoomScale: scrollView.zoomScale,
+                contentOffset: scrollView.contentOffset,
+                viewportSize: scrollView.bounds.size,
+                contentSize: scrollView.contentSize
+            )
         }
 
         private func emitViewport(_ scrollView: UIScrollView) {
@@ -417,6 +674,7 @@ private struct ZoomableCanvasView: UIViewRepresentable {
                 for bubble in self.bubbleViews.values {
                     bubble.updateContentScale(rasterScale)
                 }
+                self.updateIndicator(scrollView)
                 self.emitViewport(scrollView)
             }
 
