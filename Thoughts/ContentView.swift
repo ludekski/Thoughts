@@ -48,22 +48,31 @@ struct ContentView: View {
 
                 ZoomableCanvasView(
                     thoughts: $thoughts,
+                    editingThoughtID: $editingThoughtID,
                     canvasSize: canvasSize,
+                    keyboardHeight: keyboardHeight,
                     centerRequestID: centerRequestID,
                     indicatorController: indicatorController,
                     onViewportChange: { newViewport in
                         viewport = newViewport
                     },
                     onCanvasTap: { canvasPoint in
-                        if isEditing {
+                        if editingThoughtID != nil {
+                            UIApplication.shared.sendAction(
+                                #selector(UIResponder.resignFirstResponder),
+                                to: nil,
+                                from: nil,
+                                for: nil
+                            )
+                            editingThoughtID = nil
+                        } else if isEditing {
                             commitDraft()
                         } else {
-                            startEditing(at: canvasPoint, existingThought: nil)
+                            startEditing(at: canvasPoint)
                         }
                     },
-                    onEditThought: { thought in
-                        guard !thought.isSealed else { return }
-                        startEditing(at: thought.position, existingThought: thought)
+                    onCommitThoughtEdit: { thoughtID, text in
+                        commitThoughtEdit(id: thoughtID, text: text)
                     },
                     onToggleSeal: { thought in
                         toggleSeal(thought)
@@ -74,7 +83,7 @@ struct ContentView: View {
                 )
                 .ignoresSafeArea()
 
-                if isEditing {
+                if isEditing && editingThoughtID == nil {
                     let screenPoint = composerScreenPoint(in: proxy.size, safeArea: proxy.safeAreaInsets)
                     composer
                         .frame(maxWidth: 320)
@@ -203,30 +212,17 @@ struct ContentView: View {
         )
     }
 
-    private func startEditing(at canvasPoint: CGPoint, existingThought: Thought?) {
-        if let existingThought {
-            guard !existingThought.isSealed else { return }
-            editingThoughtID = existingThought.id
-            draft = existingThought.text
-            pendingPosition = existingThought.position
-        } else {
-            editingThoughtID = nil
-            draft = ""
-            pendingPosition = clampedCanvasPoint(canvasPoint)
-        }
+    private func startEditing(at canvasPoint: CGPoint) {
+        editingThoughtID = nil
+        draft = ""
+        pendingPosition = clampedCanvasPoint(canvasPoint)
         isEditing = true
         draftFieldFocused = true
     }
 
     private func commitDraft() {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let editingThoughtID, let index = thoughts.firstIndex(where: { $0.id == editingThoughtID }) {
-            if text.isEmpty {
-                thoughts.remove(at: index)
-            } else {
-                thoughts[index].text = text
-            }
-        } else if !text.isEmpty {
+        if !text.isEmpty {
             thoughts.append(Thought(text: text, position: pendingPosition))
         }
 
@@ -234,6 +230,20 @@ struct ContentView: View {
         draft = ""
         isEditing = false
         draftFieldFocused = false
+    }
+
+    private func commitThoughtEdit(id: UUID, text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let index = thoughts.firstIndex(where: { $0.id == id }) {
+            if trimmed.isEmpty {
+                thoughts.remove(at: index)
+            } else {
+                thoughts[index].text = trimmed
+            }
+        }
+        if editingThoughtID == id {
+            editingThoughtID = nil
+        }
     }
 
     private func toggleSeal(_ thought: Thought) {
@@ -553,12 +563,14 @@ private final class ResetAnimation {
 
 private struct ZoomableCanvasView: UIViewRepresentable {
     @Binding var thoughts: [Thought]
+    @Binding var editingThoughtID: UUID?
     let canvasSize: CGSize
+    let keyboardHeight: CGFloat
     let centerRequestID: Int
     let indicatorController: BubbleIndicatorController
     let onViewportChange: (CanvasViewport) -> Void
     let onCanvasTap: (CGPoint) -> Void
-    let onEditThought: (Thought) -> Void
+    let onCommitThoughtEdit: (UUID, String) -> Void
     let onToggleSeal: (Thought) -> Void
     let onDeleteThought: (Thought) -> Void
 
@@ -602,6 +614,7 @@ private struct ZoomableCanvasView: UIViewRepresentable {
     func updateUIView(_ scrollView: UIScrollView, context: Context) {
         context.coordinator.parent = self
         context.coordinator.syncThoughts(thoughts)
+        context.coordinator.updateKeyboardAvoidanceIfNeeded()
 
         if context.coordinator.lastCenterRequestID != centerRequestID {
             context.coordinator.lastCenterRequestID = centerRequestID
@@ -629,6 +642,8 @@ private struct ZoomableCanvasView: UIViewRepresentable {
         private var currentZoomScale: CGFloat = 1.0
         private var bubbleViews: [UUID: ThoughtBubbleView] = [:]
         private var resetAnimation: ResetAnimation?
+        private var lastKeyboardAvoidanceEditingID: UUID?
+        private var lastKeyboardAvoidanceHeight: CGFloat = 0
 
         init(parent: ZoomableCanvasView) {
             self.parent = parent
@@ -739,6 +754,38 @@ private struct ZoomableCanvasView: UIViewRepresentable {
             )
         }
 
+        func updateKeyboardAvoidanceIfNeeded() {
+            let editingID = parent.editingThoughtID
+            guard editingID != lastKeyboardAvoidanceEditingID || parent.keyboardHeight != lastKeyboardAvoidanceHeight else { return }
+            lastKeyboardAvoidanceEditingID = editingID
+            lastKeyboardAvoidanceHeight = parent.keyboardHeight
+
+            if let editingID {
+                ensureBubbleVisibleAboveKeyboard(id: editingID)
+            }
+        }
+
+        private func ensureBubbleVisibleAboveKeyboard(id: UUID) {
+            guard
+                parent.keyboardHeight > 0,
+                let scrollView,
+                let bubble = bubbleViews[id]
+            else { return }
+
+            let bubbleFrame = bubble.convert(bubble.bounds, to: scrollView)
+            let visibleBottom = scrollView.bounds.height - parent.keyboardHeight - 20
+            guard bubbleFrame.maxY > visibleBottom else { return }
+
+            let deltaY = bubbleFrame.maxY - visibleBottom
+            let maxOffsetY = max(0, scrollView.contentSize.height - scrollView.bounds.height)
+            let targetOffset = CGPoint(
+                x: scrollView.contentOffset.x,
+                y: min(maxOffsetY, scrollView.contentOffset.y + deltaY)
+            )
+            guard abs(targetOffset.y - scrollView.contentOffset.y) > 0.5 else { return }
+            scrollView.setContentOffset(targetOffset, animated: true)
+        }
+
         func centerCanvas(animated: Bool) {
             guard let scrollView else { return }
             needsInitialCenter = false
@@ -826,8 +873,10 @@ private struct ZoomableCanvasView: UIViewRepresentable {
         @objc func handleCanvasTap(_ gesture: UITapGestureRecognizer) {
             guard let containerView else { return }
             let location = gesture.location(in: containerView)
-            if containerView.hitTest(location, with: nil) is ThoughtBubbleView {
-                return
+            var hitView = containerView.hitTest(location, with: nil)
+            while let view = hitView {
+                if view is ThoughtBubbleView { return }
+                hitView = view.superview
             }
             parent.onCanvasTap(location)
         }
@@ -850,9 +899,16 @@ private struct ZoomableCanvasView: UIViewRepresentable {
                     bubble = existing
                 } else {
                     bubble = ThoughtBubbleView()
-                    bubble.onTap = { [weak self] id in
-                        guard let self, let current = self.parent.thoughts.first(where: { $0.id == id }) else { return }
-                        self.parent.onEditThought(current)
+                    bubble.onBeginEditing = { [weak self] id in
+                        guard let self else { return }
+                        self.parent.editingThoughtID = id
+                        self.ensureBubbleVisibleAboveKeyboard(id: id)
+                    }
+                    bubble.onCommitText = { [weak self] id, text in
+                        self?.parent.onCommitThoughtEdit(id, text)
+                    }
+                    bubble.onBoundsChangedWhileEditing = { [weak self] id in
+                        self?.ensureBubbleVisibleAboveKeyboard(id: id)
                     }
                     bubble.onToggleSeal = { [weak self] id in
                         guard let self, let current = self.parent.thoughts.first(where: { $0.id == id }) else { return }
@@ -881,22 +937,28 @@ private final class CanvasContainerView: UIView {}
 
 // MARK: - Bubble View with Seal Trace, Context Menu & Drag
 
-private final class ThoughtBubbleView: UIView, UIContextMenuInteractionDelegate, UIGestureRecognizerDelegate {
-    var onTap: ((UUID) -> Void)?
+private final class ThoughtBubbleView: UIView, UIContextMenuInteractionDelegate, UIGestureRecognizerDelegate, UITextViewDelegate {
+    var onBeginEditing: ((UUID) -> Void)?
+    var onCommitText: ((UUID, String) -> Void)?
+    var onBoundsChangedWhileEditing: ((UUID) -> Void)?
     var onToggleSeal: ((UUID) -> Void)?
     var onDelete: ((UUID) -> Void)?
     var onPositionChanged: ((UUID, CGPoint) -> Void)?
 
     private var thoughtID: UUID?
     private var isSealed = false
+    private var isEditingInPlace = false
     private var didCommitActionInMenu = false
     private var isMenuPresented = false
     private var isTracingSealOnHold = false
     private var currentZoomScale: CGFloat = 1.0
 
     private let label = UILabel()
+    private let textView = UITextView()
     private let sealBorderLayer = CAShapeLayer()
     private var dragStartCenter: CGPoint = .zero
+    private var tapGestureRecognizer: UITapGestureRecognizer?
+    private var panGestureRecognizer: UIPanGestureRecognizer?
 
     private var traceDisplayLink: CADisplayLink?
     private var traceStartTime: CFTimeInterval = 0
@@ -920,7 +982,21 @@ private final class ThoughtBubbleView: UIView, UIContextMenuInteractionDelegate,
         label.numberOfLines = 0
         label.font = .preferredFont(forTextStyle: .body)
         label.textColor = .label
+        label.lineBreakMode = .byWordWrapping
         addSubview(label)
+
+        textView.backgroundColor = .clear
+        textView.font = .preferredFont(forTextStyle: .body)
+        textView.adjustsFontForContentSizeCategory = true
+        textView.textColor = .label
+        textView.textContainerInset = .zero
+        textView.textContainer.lineFragmentPadding = 0
+        textView.textContainer.lineBreakMode = .byWordWrapping
+        textView.isScrollEnabled = false
+        textView.returnKeyType = .done
+        textView.isHidden = true
+        textView.delegate = self
+        addSubview(textView)
 
         applyColors()
 
@@ -934,14 +1010,17 @@ private final class ThoughtBubbleView: UIView, UIContextMenuInteractionDelegate,
         addInteraction(interaction)
 
         let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap))
+        tapGestureRecognizer = tap
         addGestureRecognizer(tap)
 
         let pan = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
         pan.delegate = self
+        panGestureRecognizer = pan
         addGestureRecognizer(pan)
     }
 
     deinit {
+        textView.delegate = nil
         stopTraceLink()
     }
 
@@ -967,27 +1046,22 @@ private final class ThoughtBubbleView: UIView, UIContextMenuInteractionDelegate,
         thoughtID = thought.id
         let previousSealed = isSealed
         isSealed = thought.isSealed
-        label.text = thought.text
+        if isSealed && isEditingInPlace {
+            textView.resignFirstResponder()
+        }
 
-        let horizontalPadding: CGFloat = 32
-        let verticalPadding: CGFloat = 20
-        let maxBubbleWidth: CGFloat = 300
-        let textSize = label.sizeThatFits(CGSize(width: maxBubbleWidth - horizontalPadding, height: .greatestFiniteMagnitude))
+        if isEditingInPlace {
+            label.isHidden = true
+            textView.isHidden = false
+        } else {
+            label.text = thought.text
+            label.isHidden = false
+            textView.isHidden = true
+            textView.text = ""
+        }
 
-        let width = max(64, ceil(textSize.width + horizontalPadding))
-        let height = max(40, ceil(textSize.height + verticalPadding))
-
-        bounds = CGRect(origin: .zero, size: CGSize(width: width, height: height))
-        label.frame = CGRect(
-            x: 16,
-            y: 10,
-            width: width - horizontalPadding,
-            height: height - verticalPadding
-        )
+        recalculateLayout()
         center = thought.position
-
-        updateSealPath()
-        updateSealLineWidth()
 
         if previousSealed != isSealed {
             let targetStrokeEnd: CGFloat = isSealed ? 1.0 : 0.0
@@ -1001,6 +1075,101 @@ private final class ThoughtBubbleView: UIView, UIContextMenuInteractionDelegate,
         }
     }
 
+    func beginEditing() {
+        guard !isSealed, !isEditingInPlace, let thoughtID else { return }
+        isEditingInPlace = true
+        isTracingSealOnHold = false
+        stopTraceLink()
+        setStrokeEndImmediate(0.0)
+        textView.text = label.text
+        label.isHidden = true
+        textView.isHidden = false
+        tapGestureRecognizer?.isEnabled = false
+        panGestureRecognizer?.isEnabled = false
+        recalculateLayout()
+        superview?.bringSubviewToFront(self)
+
+        let end = textView.endOfDocument
+        if let range = textView.textRange(from: end, to: end) {
+            textView.selectedTextRange = range
+        }
+        guard textView.becomeFirstResponder() else {
+            isEditingInPlace = false
+            label.isHidden = false
+            textView.isHidden = true
+            textView.text = ""
+            tapGestureRecognizer?.isEnabled = true
+            panGestureRecognizer?.isEnabled = true
+            recalculateLayout()
+            return
+        }
+        onBeginEditing?(thoughtID)
+    }
+
+    private func recalculateLayout() {
+        let horizontalPadding: CGFloat = 32
+        let verticalPadding: CGFloat = 20
+        let maxBubbleWidth: CGFloat = 300
+        let maxTextWidth = maxBubbleWidth - horizontalPadding
+
+        let measuredSize: CGSize
+        if isEditingInPlace {
+            let fitting = textView.sizeThatFits(CGSize(width: maxTextWidth, height: .greatestFiniteMagnitude))
+            measuredSize = CGSize(width: max(80, fitting.width), height: max(22, fitting.height))
+        } else {
+            measuredSize = label.sizeThatFits(CGSize(width: maxTextWidth, height: .greatestFiniteMagnitude))
+        }
+
+        let width = max(64, ceil(measuredSize.width + horizontalPadding))
+        let height = max(40, ceil(measuredSize.height + verticalPadding))
+        let preservedCenter = center
+
+        bounds = CGRect(origin: .zero, size: CGSize(width: width, height: height))
+        let contentFrame = CGRect(
+            x: 16,
+            y: 10,
+            width: width - horizontalPadding,
+            height: height - verticalPadding
+        )
+        label.frame = contentFrame
+        textView.frame = contentFrame
+        center = preservedCenter
+        updateSealLineWidth()
+    }
+
+    func textView(_ textView: UITextView, shouldChangeTextIn range: NSRange, replacementText text: String) -> Bool {
+        if text == "\n" {
+            textView.resignFirstResponder()
+            return false
+        }
+        return true
+    }
+
+    func textViewDidChange(_ textView: UITextView) {
+        guard isEditingInPlace else { return }
+        recalculateLayout()
+        if let thoughtID {
+            onBoundsChangedWhileEditing?(thoughtID)
+        }
+    }
+
+    func textViewDidEndEditing(_ textView: UITextView) {
+        guard isEditingInPlace else { return }
+        isEditingInPlace = false
+
+        let trimmed = textView.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        label.text = trimmed
+        label.isHidden = false
+        textView.isHidden = true
+        tapGestureRecognizer?.isEnabled = true
+        panGestureRecognizer?.isEnabled = true
+        recalculateLayout()
+
+        if let thoughtID {
+            onCommitText?(thoughtID, trimmed)
+        }
+    }
+
     func updateContentScale(_ scale: CGFloat, zoomScale: CGFloat? = nil) {
         let clampedScale = max(1.0, scale)
         if let zoomScale {
@@ -1008,6 +1177,7 @@ private final class ThoughtBubbleView: UIView, UIContextMenuInteractionDelegate,
         }
         contentScaleFactor = clampedScale
         label.contentScaleFactor = clampedScale
+        textView.contentScaleFactor = clampedScale
         sealBorderLayer.contentsScale = clampedScale
         updateSealLineWidth()
         for subview in subviews {
@@ -1072,7 +1242,7 @@ private final class ThoughtBubbleView: UIView, UIContextMenuInteractionDelegate,
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         super.touchesBegan(touches, with: event)
-        guard !isMenuPresented, !isSealed else { return }
+        guard !isMenuPresented, !isSealed, !isEditingInPlace else { return }
         didCommitActionInMenu = false
         isTracingSealOnHold = true
         startTrace(to: 1.0, duration: 0.72)
@@ -1080,25 +1250,25 @@ private final class ThoughtBubbleView: UIView, UIContextMenuInteractionDelegate,
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
         super.touchesEnded(touches, with: event)
-        guard !isMenuPresented, !didCommitActionInMenu, !isSealed else { return }
+        guard !isMenuPresented, !didCommitActionInMenu, !isSealed, !isEditingInPlace else { return }
         isTracingSealOnHold = false
         startTrace(to: 0.0, duration: 0.24)
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
         super.touchesCancelled(touches, with: event)
-        guard !isMenuPresented, !didCommitActionInMenu, !isSealed else { return }
+        guard !isMenuPresented, !didCommitActionInMenu, !isSealed, !isEditingInPlace else { return }
         isTracingSealOnHold = false
         startTrace(to: 0.0, duration: 0.24)
     }
 
     @objc private func handleTap() {
-        guard !isSealed, let thoughtID else { return }
-        onTap?(thoughtID)
+        guard !isSealed else { return }
+        beginEditing()
     }
 
     @objc private func handlePan(_ gesture: UIPanGestureRecognizer) {
-        guard let superview, let thoughtID else { return }
+        guard !isEditingInPlace, let superview, let thoughtID else { return }
         let translation = gesture.translation(in: superview)
 
         switch gesture.state {
@@ -1122,7 +1292,7 @@ private final class ThoughtBubbleView: UIView, UIContextMenuInteractionDelegate,
         _ interaction: UIContextMenuInteraction,
         configurationForMenuAtLocation location: CGPoint
     ) -> UIContextMenuConfiguration? {
-        guard let thoughtID else { return nil }
+        guard let thoughtID, !isEditingInPlace else { return nil }
         let currentlySealed = isSealed
         return UIContextMenuConfiguration(identifier: thoughtID as NSCopying, previewProvider: nil) { [weak self] _ in
             let sealTitle = currentlySealed ? "Unseal" : "Seal"
