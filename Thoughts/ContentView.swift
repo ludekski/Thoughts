@@ -19,7 +19,10 @@ private struct CanvasViewport: Equatable {
 /// - Tap empty canvas to open the inline composer at that canvas point.
 /// - Drag a bubble to reposition it; long-press for a bubble-anchored Delete menu.
 struct ContentView: View {
+    @Environment(\.scenePhase) private var scenePhase
+
     @State private var thoughts: [Thought] = []
+    @State private var hasLoaded = false
     @State private var isEditing = false
     @State private var draft = ""
     @State private var pendingPosition = CGPoint(x: 2000, y: 2000)
@@ -27,6 +30,7 @@ struct ContentView: View {
     @State private var viewport = CanvasViewport()
     @State private var keyboardHeight: CGFloat = 0
     @State private var centerRequestID = 0
+    @State private var saveTask: Task<Void, Never>?
     @FocusState private var draftFieldFocused: Bool
 
     private let canvasSize = CGSize(width: 4000, height: 4000)
@@ -81,6 +85,20 @@ struct ContentView: View {
             .animation(.easeOut(duration: 0.15), value: isEditing)
         }
         .ignoresSafeArea(.keyboard)
+        .onAppear {
+            guard !hasLoaded else { return }
+            hasLoaded = true
+            thoughts = ThoughtStore.load()
+        }
+        .onChange(of: thoughts) { updated in
+            scheduleSave(updated)
+        }
+        .onChange(of: scenePhase) { phase in
+            if phase == .background {
+                saveTask?.cancel()
+                ThoughtStore.save(thoughts)
+            }
+        }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { note in
             updateKeyboardHeight(from: note)
         }
@@ -135,6 +153,15 @@ struct ContentView: View {
             .foregroundColor(.secondary)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .allowsHitTesting(false)
+    }
+
+    private func scheduleSave(_ updated: [Thought]) {
+        saveTask?.cancel()
+        saveTask = Task {
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard !Task.isCancelled else { return }
+            ThoughtStore.save(updated)
+        }
     }
 
     private func updateKeyboardHeight(from notification: Notification) {
