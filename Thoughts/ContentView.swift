@@ -1042,6 +1042,7 @@ private final class ThoughtBubbleView: UIView, UIContextMenuInteractionDelegate,
     private var isMenuPresented = false
     private var isTracingSealOnHold = false
     private var currentZoomScale: CGFloat = 1.0
+    private var lastAppliedContentScale: CGFloat = 1.0
 
     private let label = UILabel()
     private let textView = UITextView()
@@ -1178,6 +1179,7 @@ private final class ThoughtBubbleView: UIView, UIContextMenuInteractionDelegate,
         textView.text = label.text
         label.isHidden = true
         textView.isHidden = false
+        updateContentScale(lastAppliedContentScale)
         tapGestureRecognizer?.isEnabled = false
         panGestureRecognizer?.isEnabled = false
         detachContextMenuInteraction()
@@ -1282,19 +1284,37 @@ private final class ThoughtBubbleView: UIView, UIContextMenuInteractionDelegate,
 
     func updateContentScale(_ scale: CGFloat, zoomScale: CGFloat? = nil) {
         let clampedScale = max(1.0, scale)
+        lastAppliedContentScale = clampedScale
         if let zoomScale {
             currentZoomScale = max(0.01, zoomScale)
         }
         contentScaleFactor = clampedScale
+        layer.contentsScale = clampedScale
         label.contentScaleFactor = clampedScale
-        textView.contentScaleFactor = clampedScale
         sealBorderLayer.contentsScale = clampedScale
         updateSealLineWidth()
-        for subview in subviews {
-            subview.contentScaleFactor = clampedScale
-            subview.setNeedsDisplay()
+
+        applyScaleRecursive(to: textView, scale: clampedScale)
+        for subview in subviews where subview !== textView {
+            applyScaleRecursive(to: subview, scale: clampedScale)
         }
         setNeedsDisplay()
+    }
+
+    private func applyScaleRecursive(to view: UIView, scale: CGFloat) {
+        view.contentScaleFactor = scale
+        view.layer.contentsScale = scale
+        applyLayerScaleRecursive(to: view.layer, scale: scale)
+        for subview in view.subviews {
+            applyScaleRecursive(to: subview, scale: scale)
+        }
+    }
+
+    private func applyLayerScaleRecursive(to layer: CALayer, scale: CGFloat) {
+        layer.contentsScale = scale
+        for sublayer in layer.sublayers ?? [] {
+            applyLayerScaleRecursive(to: sublayer, scale: scale)
+        }
     }
 
     private func updateSealLineWidth() {
