@@ -488,6 +488,57 @@ private final class BubbleIndicatorView: UIView {
 
 // MARK: - UIKit Zoomable Canvas
 
+private final class ResetAnimation {
+    private var displayLink: CADisplayLink?
+    private let startTime: CFTimeInterval
+    private let duration: CFTimeInterval
+    private let fromZoom: CGFloat
+    private let toZoom: CGFloat
+    private let fromOffset: CGPoint
+    private let onStep: (CGFloat, CGFloat, CGPoint) -> Void
+    private let onComplete: () -> Void
+
+    init(
+        duration: CFTimeInterval = 0.42,
+        fromZoom: CGFloat,
+        toZoom: CGFloat = 1.0,
+        fromOffset: CGPoint,
+        onStep: @escaping (CGFloat, CGFloat, CGPoint) -> Void,
+        onComplete: @escaping () -> Void
+    ) {
+        self.duration = duration
+        self.fromZoom = fromZoom
+        self.toZoom = toZoom
+        self.fromOffset = fromOffset
+        self.onStep = onStep
+        self.onComplete = onComplete
+        self.startTime = CACurrentMediaTime()
+
+        let link = CADisplayLink(target: self, selector: #selector(tick(_:)))
+        link.add(to: .main, forMode: .common)
+        self.displayLink = link
+    }
+
+    func cancel() {
+        displayLink?.invalidate()
+        displayLink = nil
+    }
+
+    @objc private func tick(_ link: CADisplayLink) {
+        let elapsed = CACurrentMediaTime() - startTime
+        let rawT = min(max(elapsed / duration, 0), 1)
+        let eased = 1 - pow(1 - rawT, 3)
+        let zoom = fromZoom + (toZoom - fromZoom) * eased
+
+        onStep(eased, zoom, fromOffset)
+
+        if rawT >= 1 {
+            cancel()
+            onComplete()
+        }
+    }
+}
+
 private struct ZoomableCanvasView: UIViewRepresentable {
     @Binding var thoughts: [Thought]
     let canvasSize: CGSize
@@ -564,6 +615,7 @@ private struct ZoomableCanvasView: UIViewRepresentable {
         private var userHasInteracted = false
         private var currentZoomScale: CGFloat = 1.0
         private var bubbleViews: [UUID: ThoughtBubbleView] = [:]
+        private var resetAnimation: ResetAnimation?
 
         init(parent: ZoomableCanvasView) {
             self.parent = parent
@@ -574,11 +626,15 @@ private struct ZoomableCanvasView: UIViewRepresentable {
         }
 
         func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+            resetAnimation?.cancel()
+            resetAnimation = nil
             userHasInteracted = true
             needsInitialCenter = false
         }
 
         func scrollViewWillBeginZooming(_ scrollView: UIScrollView, with view: UIView?) {
+            resetAnimation?.cancel()
+            resetAnimation = nil
             userHasInteracted = true
             needsInitialCenter = false
         }
@@ -644,6 +700,21 @@ private struct ZoomableCanvasView: UIViewRepresentable {
             return CGPoint(x: offsetX, y: offsetY)
         }
 
+        private func canvasCenter(from scrollView: UIScrollView) -> CGPoint {
+            let zoom = max(0.01, scrollView.zoomScale)
+            return CGPoint(
+                x: (scrollView.contentOffset.x + scrollView.bounds.width * 0.5) / zoom,
+                y: (scrollView.contentOffset.y + scrollView.bounds.height * 0.5) / zoom
+            )
+        }
+
+        private func minMaxClamped(_ point: CGPoint, maxX: CGFloat, maxY: CGFloat) -> CGPoint {
+            CGPoint(
+                x: min(max(point.x, 0), maxX),
+                y: min(max(point.y, 0), maxY)
+            )
+        }
+
         private func updateIndicator(_ scrollView: UIScrollView) {
             guard let indicatorView = parent.indicatorController.view else { return }
             indicatorView.update(
@@ -666,10 +737,20 @@ private struct ZoomableCanvasView: UIViewRepresentable {
         func centerCanvas(animated: Bool) {
             guard let scrollView else { return }
             needsInitialCenter = false
+            resetAnimation?.cancel()
+            resetAnimation = nil
+
+            let startZoom = scrollView.zoomScale
+            let startOffset = scrollView.contentOffset
             let targetOffset = centeredOffset(for: scrollView)
+            let startCenterInCanvas = CGPoint(
+                x: (startOffset.x + scrollView.bounds.width * 0.5) / max(0.01, startZoom),
+                y: (startOffset.y + scrollView.bounds.height * 0.5) / max(0.01, startZoom)
+            )
+            let canvasCenter = CGPoint(x: parent.canvasSize.width * 0.5, y: parent.canvasSize.height * 0.5)
 
             let applyScaleAndFinish = {
-                let rasterScale = 1.0 * self.effectiveScreenScale(for: scrollView)
+                let rasterScale = self.effectiveScreenScale(for: scrollView)
                 self.currentZoomScale = 1.0
                 for bubble in self.bubbleViews.values {
                     bubble.updateContentScale(rasterScale)
@@ -678,18 +759,63 @@ private struct ZoomableCanvasView: UIViewRepresentable {
                 self.emitViewport(scrollView)
             }
 
-            if animated {
-                UIView.animate(withDuration: 0.25, delay: 0, options: [.curveEaseOut]) {
-                    scrollView.zoomScale = 1.0
-                    scrollView.contentOffset = targetOffset
-                } completion: { _ in
-                    applyScaleAndFinish()
-                }
-            } else {
+            guard animated else {
                 scrollView.zoomScale = 1.0
                 scrollView.contentOffset = targetOffset
                 applyScaleAndFinish()
+                return
             }
+
+            resetAnimation = ResetAnimation(
+                duration: 0.42,
+                fromZoom: startZoom,
+                toZoom: 1.0,
+                fromOffset: startOffset,
+                onStep: { [weak self, weak scrollView] eased, zoom, fromOffset in
+                    guard let self, let scrollView else { return }
+
+                    if abs(scrollView.zoomScale - zoom) > 0.0005 {
+                        scrollView.zoomScale = zoom
+                    }
+
+                    let targetOffset = self.centeredOffset(for: scrollView)
+                    let interpCenter = CGPoint(
+                        x: startCenterInCanvas.x + (canvasCenter.x - startCenterInCanvas.x) * eased,
+                        y: startCenterInCanvas.y + (canvasCenter.y - startCenterInCanvas.y) * eased
+                    )
+                    let desiredOffset = CGPoint(
+                        x: interpCenter.x * zoom - scrollView.bounds.width * 0.5,
+                        y: interpCenter.y * zoom - scrollView.bounds.height * 0.5
+                    )
+                    let maxX = max(0, scrollView.contentSize.width - scrollView.bounds.width)
+                    let maxY = max(0, scrollView.contentSize.height - scrollView.bounds.height)
+                    let clampedDesired = self.minMaxClamped(desiredOffset, maxX: maxX, maxY: maxY)
+
+                    let directOffset = CGPoint(
+                        x: fromOffset.x + (targetOffset.x - fromOffset.x) * eased,
+                        y: fromOffset.y + (targetOffset.y - fromOffset.y) * eased
+                    )
+                    let blendedOffset = CGPoint(
+                        x: clampedDesired.x + (targetOffset.x - clampedDesired.x) * (eased * eased),
+                        y: clampedDesired.y + (targetOffset.y - clampedDesired.y) * (eased * eased)
+                    )
+
+                    let isZooming = abs(1.0 - startZoom) > 0.001
+                    scrollView.contentOffset = eased > 0.995
+                        ? targetOffset
+                        : self.minMaxClamped(isZooming ? blendedOffset : directOffset, maxX: maxX, maxY: maxY)
+
+                    self.updateIndicator(scrollView)
+                    self.emitViewport(scrollView)
+                },
+                onComplete: { [weak self, weak scrollView] in
+                    guard let self, let scrollView else { return }
+                    self.resetAnimation = nil
+                    scrollView.zoomScale = 1.0
+                    scrollView.contentOffset = self.centeredOffset(for: scrollView)
+                    applyScaleAndFinish()
+                }
+            )
         }
 
         @objc func handleCanvasTap(_ gesture: UITapGestureRecognizer) {
