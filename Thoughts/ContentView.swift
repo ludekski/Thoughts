@@ -958,6 +958,64 @@ private struct ZoomableCanvasView: UIViewRepresentable {
             )
         }
 
+        func zoomToBubbleAndEdit(id: UUID, completion: @escaping () -> Void) {
+            guard
+                let scrollView,
+                let bubble = bubbleViews[id]
+            else {
+                completion()
+                return
+            }
+
+            guard scrollView.zoomScale < 1.0 else {
+                completion()
+                return
+            }
+
+            resetAnimation?.cancel()
+            resetAnimation = nil
+            needsInitialCenter = false
+            userHasInteracted = true
+
+            let bubbleCenterInCanvas = bubble.center
+            let targetZoom: CGFloat = 1.0
+            let maxOffsetX = max(0, parent.canvasSize.width - scrollView.bounds.width)
+            let maxOffsetY = max(0, parent.canvasSize.height - scrollView.bounds.height)
+
+            let rawOffsetX = bubbleCenterInCanvas.x * targetZoom - scrollView.bounds.width * 0.5
+            let rawOffsetY = bubbleCenterInCanvas.y * targetZoom - scrollView.bounds.height * 0.5
+            let targetOffset = CGPoint(
+                x: min(max(rawOffsetX, 0), maxOffsetX),
+                y: min(max(rawOffsetY, 0), maxOffsetY)
+            )
+
+            let wasSuppressingAutoScroll = (scrollView as? CenteringScrollView)?.suppressAutoScrollToFirstResponder ?? false
+            (scrollView as? CenteringScrollView)?.suppressAutoScrollToFirstResponder = true
+
+            UIView.animate(
+                withDuration: 0.28,
+                delay: 0,
+                options: [.curveEaseOut, .beginFromCurrentState]
+            ) {
+                scrollView.zoomScale = targetZoom
+                scrollView.contentOffset = targetOffset
+                self.updateIndicator(scrollView)
+            } completion: { [weak self] _ in
+                guard let self else {
+                    completion()
+                    return
+                }
+                self.currentZoomScale = 1.0
+                let rasterScale = self.effectiveScreenScale(for: scrollView)
+                for view in self.bubbleViews.values {
+                    view.updateContentScale(rasterScale, zoomScale: 1.0)
+                }
+                self.emitViewport(scrollView)
+                (scrollView as? CenteringScrollView)?.suppressAutoScrollToFirstResponder = wasSuppressingAutoScroll
+                completion()
+            }
+        }
+
         @objc func handleCanvasTap(_ gesture: UITapGestureRecognizer) {
             guard let containerView else { return }
             let location = gesture.location(in: containerView)
@@ -1007,6 +1065,19 @@ private struct ZoomableCanvasView: UIViewRepresentable {
                     bubble.onBoundsChangedWhileEditing = { [weak self] id in
                         self?.handleBoundsChangedWhileEditing(id: id)
                     }
+                    bubble.onTap = { [weak self] id in
+                        guard let self, let current = self.parent.thoughts.first(where: { $0.id == id }) else { return }
+                        guard !current.isSealed else { return }
+
+                        let currentZoom = self.scrollView?.zoomScale ?? self.currentZoomScale
+                        if currentZoom < 1.0 {
+                            self.zoomToBubbleAndEdit(id: id) {
+                                self.bubbleViews[id]?.beginEditing()
+                            }
+                        } else {
+                            self.bubbleViews[id]?.beginEditing()
+                        }
+                    }
                     bubble.onToggleSeal = { [weak self] id in
                         guard let self, let current = self.parent.thoughts.first(where: { $0.id == id }) else { return }
                         self.parent.onToggleSeal(current)
@@ -1039,6 +1110,7 @@ private final class ThoughtBubbleView: UIView, UIContextMenuInteractionDelegate,
     var onCancelEditing: ((UUID) -> Void)?
     var onCommitText: ((UUID, String) -> Void)?
     var onBoundsChangedWhileEditing: ((UUID) -> Void)?
+    var onTap: ((UUID) -> Void)?
     var onToggleSeal: ((UUID) -> Void)?
     var onDelete: ((UUID) -> Void)?
     var onPositionChanged: ((UUID, CGPoint) -> Void)?
@@ -1437,8 +1509,8 @@ private final class ThoughtBubbleView: UIView, UIContextMenuInteractionDelegate,
     }
 
     @objc private func handleTap() {
-        guard !isSealed else { return }
-        beginEditing()
+        guard !isSealed, !isEditingInPlace, let thoughtID else { return }
+        onTap?(thoughtID)
     }
 
     @objc private func handlePan(_ gesture: UIPanGestureRecognizer) {
