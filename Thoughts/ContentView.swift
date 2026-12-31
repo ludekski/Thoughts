@@ -1023,9 +1023,10 @@ private final class ThoughtBubbleView: UIView, UIContextMenuInteractionDelegate,
     }
 
     private func updateSealPath() {
-        let inset: CGFloat = 1.0
+        let inset = max(1.5, sealBorderLayer.lineWidth * 0.5 + 1.0)
         let rect = bounds.insetBy(dx: inset, dy: inset)
-        let path = UIBezierPath(roundedRect: rect, cornerRadius: 16)
+        let cornerRadius = max(4, 16 - (inset - 1.0))
+        let path = UIBezierPath(roundedRect: rect, cornerRadius: cornerRadius)
         sealBorderLayer.frame = bounds
         sealBorderLayer.path = path.cgPath
     }
@@ -1197,9 +1198,13 @@ private final class ThoughtBubbleView: UIView, UIContextMenuInteractionDelegate,
         _ interaction: UIContextMenuInteraction,
         previewForHighlightingMenuWithConfiguration configuration: UIContextMenuConfiguration
     ) -> UITargetedPreview? {
+        let margin = max(6, sealBorderLayer.lineWidth + 2)
+        let expandedRect = bounds.insetBy(dx: -margin, dy: -margin)
+        let radius = max(16, 16 + margin)
+
         let parameters = UIPreviewParameters()
         parameters.backgroundColor = .clear
-        parameters.visiblePath = UIBezierPath(roundedRect: bounds, cornerRadius: 16)
+        parameters.visiblePath = UIBezierPath(roundedRect: expandedRect, cornerRadius: radius)
         return UITargetedPreview(view: self, parameters: parameters)
     }
 }
