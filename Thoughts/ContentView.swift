@@ -1043,6 +1043,7 @@ private final class ThoughtBubbleView: UIView, UIContextMenuInteractionDelegate,
     private var isTracingSealOnHold = false
     private var currentZoomScale: CGFloat = 1.0
     private var lastAppliedContentScale: CGFloat = 1.0
+    private var textContentFrame: CGRect = .zero
 
     private let label = UILabel()
     private let textView = UITextView()
@@ -1225,7 +1226,7 @@ private final class ThoughtBubbleView: UIView, UIContextMenuInteractionDelegate,
 
         let measuredSize: CGSize
         if isEditingInPlace {
-            let fitting = textView.sizeThatFits(CGSize(width: maxTextWidth, height: .greatestFiniteMagnitude))
+            let fitting = measureEditingText(textView.text, maxWidth: maxTextWidth)
             measuredSize = CGSize(width: max(80, fitting.width), height: max(22, fitting.height))
         } else {
             measuredSize = label.sizeThatFits(CGSize(width: maxTextWidth, height: .greatestFiniteMagnitude))
@@ -1242,10 +1243,25 @@ private final class ThoughtBubbleView: UIView, UIContextMenuInteractionDelegate,
             width: width - horizontalPadding,
             height: height - verticalPadding
         )
+        textContentFrame = contentFrame
         label.frame = contentFrame
-        textView.frame = contentFrame
+        applyEditTextSharpness()
         center = preservedCenter
         updateSealLineWidth()
+    }
+
+    private func measureEditingText(_ text: String, maxWidth: CGFloat) -> CGSize {
+        let font = preferredBodyFont
+        let measured = (text as NSString).boundingRect(
+            with: CGSize(width: maxWidth, height: .greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            attributes: [.font: font],
+            context: nil
+        )
+        return CGSize(
+            width: min(maxWidth, ceil(measured.width)),
+            height: ceil(measured.height)
+        )
     }
 
     func textView(_ textView: UITextView, shouldChangeTextIn range: NSRange, replacementText text: String) -> Bool {
@@ -1294,11 +1310,48 @@ private final class ThoughtBubbleView: UIView, UIContextMenuInteractionDelegate,
         sealBorderLayer.contentsScale = clampedScale
         updateSealLineWidth()
 
-        applyScaleRecursive(to: textView, scale: clampedScale)
-        for subview in subviews where subview !== textView {
+        applyScaleRecursive(to: label, scale: clampedScale)
+        for subview in subviews where subview !== textView && subview !== label {
             applyScaleRecursive(to: subview, scale: clampedScale)
         }
+        applyEditTextSharpness()
         setNeedsDisplay()
+    }
+
+    private var preferredBodyFont: UIFont {
+        UIFont.preferredFont(forTextStyle: .body)
+    }
+
+    private func applyEditTextSharpness() {
+        guard isEditingInPlace, !textContentFrame.isEmpty else {
+            textView.font = preferredBodyFont
+            textView.frame = textContentFrame
+            textView.transform = .identity
+            applyScaleRecursive(to: textView, scale: lastAppliedContentScale)
+            return
+        }
+
+        let zoom = max(currentZoomScale, 0.01)
+        let factor = max(1.0, zoom)
+        if factor > 1.01 {
+            let baseFont = preferredBodyFont
+            textView.font = UIFont(descriptor: baseFont.fontDescriptor, size: baseFont.pointSize * factor)
+            let scaledSize = CGSize(
+                width: textContentFrame.width * factor,
+                height: textContentFrame.height * factor
+            )
+            textView.bounds = CGRect(origin: .zero, size: scaledSize)
+            textView.transform = CGAffineTransform(scaleX: 1.0 / factor, y: 1.0 / factor)
+            textView.center = CGPoint(x: textContentFrame.midX, y: textContentFrame.midY)
+            let screenScale = max(1.0, lastAppliedContentScale / max(currentZoomScale, 0.01))
+            applyScaleRecursive(to: textView, scale: screenScale)
+        } else {
+            textView.font = preferredBodyFont
+            textView.frame = textContentFrame
+            textView.transform = .identity
+            applyScaleRecursive(to: textView, scale: lastAppliedContentScale)
+        }
+        textView.setNeedsLayout()
     }
 
     private func applyScaleRecursive(to view: UIView, scale: CGFloat) {
