@@ -320,6 +320,7 @@ private struct ZoomableCanvasView: UIViewRepresentable {
 
         private var needsInitialCenter = true
         private var userHasInteracted = false
+        private var currentZoomScale: CGFloat = 1.0
         private var bubbleViews: [UUID: ThoughtBubbleView] = [:]
 
         init(parent: ZoomableCanvasView) {
@@ -345,7 +346,23 @@ private struct ZoomableCanvasView: UIViewRepresentable {
         }
 
         func scrollViewDidZoom(_ scrollView: UIScrollView) {
+            currentZoomScale = scrollView.zoomScale
             emitViewport(scrollView)
+        }
+
+        func scrollViewDidEndZooming(_ scrollView: UIScrollView, with view: UIView?, atScale scale: CGFloat) {
+            currentZoomScale = scale
+            let rasterScale = scale * effectiveScreenScale(for: scrollView)
+            for bubble in bubbleViews.values {
+                bubble.updateContentScale(rasterScale)
+            }
+            emitViewport(scrollView)
+        }
+
+        private func effectiveScreenScale(for scrollView: UIScrollView) -> CGFloat {
+            let scale = scrollView.window?.windowScene?.screen.scale
+                ?? scrollView.traitCollection.displayScale
+            return scale > 0 ? scale : 1.0
         }
 
         func handleScrollViewLayout(_ scrollView: UIScrollView) {
@@ -394,17 +411,26 @@ private struct ZoomableCanvasView: UIViewRepresentable {
             needsInitialCenter = false
             let targetOffset = centeredOffset(for: scrollView)
 
+            let applyScaleAndFinish = {
+                let rasterScale = 1.0 * self.effectiveScreenScale(for: scrollView)
+                self.currentZoomScale = 1.0
+                for bubble in self.bubbleViews.values {
+                    bubble.updateContentScale(rasterScale)
+                }
+                self.emitViewport(scrollView)
+            }
+
             if animated {
                 UIView.animate(withDuration: 0.25, delay: 0, options: [.curveEaseOut]) {
                     scrollView.zoomScale = 1.0
                     scrollView.contentOffset = targetOffset
                 } completion: { _ in
-                    self.emitViewport(scrollView)
+                    applyScaleAndFinish()
                 }
             } else {
                 scrollView.zoomScale = 1.0
                 scrollView.contentOffset = targetOffset
-                emitViewport(scrollView)
+                applyScaleAndFinish()
             }
         }
 
@@ -425,6 +451,9 @@ private struct ZoomableCanvasView: UIViewRepresentable {
                 view.removeFromSuperview()
                 bubbleViews.removeValue(forKey: id)
             }
+
+            let activeZoomScale = scrollView?.zoomScale ?? currentZoomScale
+            let rasterScale = activeZoomScale * (scrollView.map(effectiveScreenScale(for:)) ?? 1.0)
 
             for thought in thoughts {
                 let bubble: ThoughtBubbleView
@@ -449,6 +478,7 @@ private struct ZoomableCanvasView: UIViewRepresentable {
                 }
 
                 bubble.configure(with: thought)
+                bubble.updateContentScale(rasterScale)
             }
         }
     }
@@ -513,6 +543,17 @@ private final class ThoughtBubbleView: UIView, UIContextMenuInteractionDelegate 
             height: height - verticalPadding
         )
         center = thought.position
+    }
+
+    func updateContentScale(_ scale: CGFloat) {
+        let clampedScale = max(1.0, scale)
+        contentScaleFactor = clampedScale
+        label.contentScaleFactor = clampedScale
+        for subview in subviews {
+            subview.contentScaleFactor = clampedScale
+            subview.setNeedsDisplay()
+        }
+        setNeedsDisplay()
     }
 
     @objc private func handleTap() {
