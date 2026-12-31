@@ -1078,15 +1078,15 @@ private final class ThoughtBubbleView: UIView, UIContextMenuInteractionDelegate,
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
         super.touchesEnded(touches, with: event)
         guard !isMenuPresented, !didCommitActionInMenu, !isSealed else { return }
-        DispatchQueue.main.async { [weak self] in
-            guard let self, !self.isMenuPresented, !self.didCommitActionInMenu, !self.isSealed else { return }
-            self.isTracingSealOnHold = false
-            self.startTrace(to: 0.0, duration: 0.24)
-        }
+        isTracingSealOnHold = false
+        startTrace(to: 0.0, duration: 0.24)
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
         super.touchesCancelled(touches, with: event)
+        guard !isMenuPresented, !didCommitActionInMenu, !isSealed else { return }
+        isTracingSealOnHold = false
+        startTrace(to: 0.0, duration: 0.24)
     }
 
     @objc private func handleTap() {
@@ -1158,9 +1158,12 @@ private final class ThoughtBubbleView: UIView, UIContextMenuInteractionDelegate,
             isTracingSealOnHold = false
             stopTraceLink()
             setStrokeEndImmediate(1.0)
-        } else if traceDisplayLink == nil && abs(traceCurrent - 1.0) > 0.01 {
-            isTracingSealOnHold = true
-            startTrace(to: 1.0, duration: 0.28)
+        } else if abs(traceCurrent - 1.0) > 0.01 {
+            let isSealTraceActive = traceDisplayLink != nil && abs(traceTo - 1.0) < 0.01
+            if !isSealTraceActive {
+                isTracingSealOnHold = true
+                startTrace(to: 1.0, duration: 0.28)
+            }
         }
     }
 
@@ -1169,20 +1172,22 @@ private final class ThoughtBubbleView: UIView, UIContextMenuInteractionDelegate,
         willEndFor configuration: UIContextMenuConfiguration,
         animator: UIContextMenuInteractionAnimating?
     ) {
+        let shouldRetract = !didCommitActionInMenu && !isSealed
+        isMenuPresented = false
+        isTracingSealOnHold = false
+
+        if shouldRetract {
+            startTrace(to: 0.0, duration: 0.24)
+        }
+
         animator?.addCompletion { [weak self] in
             guard let self else { return }
-            self.isMenuPresented = false
-            self.isTracingSealOnHold = false
-
             if self.didCommitActionInMenu {
                 if !self.isSealed && self.traceDisplayLink == nil {
                     self.setStrokeEndImmediate(0.0)
                 }
-            } else {
-                let settledTarget: CGFloat = self.isSealed ? 1.0 : 0.0
-                if abs(self.traceCurrent - settledTarget) > 0.01 {
-                    self.startTrace(to: settledTarget, duration: 0.24)
-                }
+            } else if !self.isSealed && self.traceDisplayLink == nil && self.traceCurrent > 0.01 {
+                self.setStrokeEndImmediate(0.0)
             }
             self.didCommitActionInMenu = false
         }
