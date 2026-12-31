@@ -1019,7 +1019,7 @@ private final class ThoughtBubbleView: UIView, UIContextMenuInteractionDelegate,
 
     private func updateSealLineWidth() {
         let zoomCompensation = currentZoomScale < 1.0 ? min(1.8, 1.0 / sqrt(currentZoomScale)) : 1.0
-        sealBorderLayer.lineWidth = 4.0 * zoomCompensation
+        sealBorderLayer.lineWidth = 2.5 * zoomCompensation
     }
 
     private func updateSealPath() {
