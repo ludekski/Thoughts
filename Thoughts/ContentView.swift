@@ -1019,13 +1019,15 @@ private final class ThoughtBubbleView: UIView, UIContextMenuInteractionDelegate,
 
     private func updateSealLineWidth() {
         let zoomCompensation = currentZoomScale < 1.0 ? min(1.8, 1.0 / sqrt(currentZoomScale)) : 1.0
-        sealBorderLayer.lineWidth = 2.5 * zoomCompensation
+        sealBorderLayer.lineWidth = 4.0 * zoomCompensation
+        updateSealPath()
     }
 
     private func updateSealPath() {
-        let inset = max(1.5, sealBorderLayer.lineWidth * 0.5 + 1.0)
-        let rect = bounds.insetBy(dx: inset, dy: inset)
-        let cornerRadius = max(4, 16 - (inset - 1.0))
+        // Straddle/hug the outer edge of the bubble background instead of sitting inside it.
+        let outwardOffset = max(1.0, sealBorderLayer.lineWidth * 0.35)
+        let rect = bounds.insetBy(dx: -outwardOffset, dy: -outwardOffset)
+        let cornerRadius = 16 + outwardOffset
         let path = UIBezierPath(roundedRect: rect, cornerRadius: cornerRadius)
         sealBorderLayer.frame = bounds
         sealBorderLayer.path = path.cgPath
@@ -1198,13 +1200,13 @@ private final class ThoughtBubbleView: UIView, UIContextMenuInteractionDelegate,
         _ interaction: UIContextMenuInteraction,
         previewForHighlightingMenuWithConfiguration configuration: UIContextMenuConfiguration
     ) -> UITargetedPreview? {
-        let margin = max(6, sealBorderLayer.lineWidth + 2)
+        let outwardOffset = max(1.0, sealBorderLayer.lineWidth * 0.35)
+        let margin = outwardOffset + sealBorderLayer.lineWidth + 4
         let expandedRect = bounds.insetBy(dx: -margin, dy: -margin)
-        let radius = max(16, 16 + margin)
 
         let parameters = UIPreviewParameters()
         parameters.backgroundColor = .clear
-        parameters.visiblePath = UIBezierPath(roundedRect: expandedRect, cornerRadius: radius)
+        parameters.visiblePath = UIBezierPath(roundedRect: expandedRect, cornerRadius: 16 + margin)
         return UITargetedPreview(view: self, parameters: parameters)
     }
 }
