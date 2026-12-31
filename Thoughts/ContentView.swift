@@ -50,7 +50,6 @@ struct ContentView: View {
                     thoughts: $thoughts,
                     editingThoughtID: $editingThoughtID,
                     canvasSize: canvasSize,
-                    keyboardHeight: keyboardHeight,
                     centerRequestID: centerRequestID,
                     indicatorController: indicatorController,
                     onViewportChange: { newViewport in
@@ -565,7 +564,6 @@ private struct ZoomableCanvasView: UIViewRepresentable {
     @Binding var thoughts: [Thought]
     @Binding var editingThoughtID: UUID?
     let canvasSize: CGSize
-    let keyboardHeight: CGFloat
     let centerRequestID: Int
     let indicatorController: BubbleIndicatorController
     let onViewportChange: (CanvasViewport) -> Void
@@ -614,7 +612,6 @@ private struct ZoomableCanvasView: UIViewRepresentable {
     func updateUIView(_ scrollView: UIScrollView, context: Context) {
         context.coordinator.parent = self
         context.coordinator.syncThoughts(thoughts)
-        context.coordinator.updateKeyboardAvoidanceIfNeeded()
 
         if context.coordinator.lastCenterRequestID != centerRequestID {
             context.coordinator.lastCenterRequestID = centerRequestID
@@ -624,10 +621,16 @@ private struct ZoomableCanvasView: UIViewRepresentable {
 
     private final class CenteringScrollView: UIScrollView {
         var onLayout: ((UIScrollView) -> Void)?
+        var suppressAutoScrollToFirstResponder = false
 
         override func layoutSubviews() {
             super.layoutSubviews()
             onLayout?(self)
+        }
+
+        override func scrollRectToVisible(_ rect: CGRect, animated: Bool) {
+            guard !suppressAutoScrollToFirstResponder else { return }
+            super.scrollRectToVisible(rect, animated: animated)
         }
     }
 
@@ -642,11 +645,28 @@ private struct ZoomableCanvasView: UIViewRepresentable {
         private var currentZoomScale: CGFloat = 1.0
         private var bubbleViews: [UUID: ThoughtBubbleView] = [:]
         private var resetAnimation: ResetAnimation?
-        private var lastKeyboardAvoidanceEditingID: UUID?
-        private var lastKeyboardAvoidanceHeight: CGFloat = 0
+        private var activeEditingID: UUID?
+        private var latestKeyboardFrameInScreen: CGRect?
 
         init(parent: ZoomableCanvasView) {
             self.parent = parent
+            super.init()
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(handleKeyboardWillChangeFrame(_:)),
+                name: UIResponder.keyboardWillChangeFrameNotification,
+                object: nil
+            )
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(handleKeyboardWillHide(_:)),
+                name: UIResponder.keyboardWillHideNotification,
+                object: nil
+            )
+        }
+
+        deinit {
+            NotificationCenter.default.removeObserver(self)
         }
 
         func viewForZooming(in scrollView: UIScrollView) -> UIView? {
@@ -754,36 +774,96 @@ private struct ZoomableCanvasView: UIViewRepresentable {
             )
         }
 
-        func updateKeyboardAvoidanceIfNeeded() {
-            let editingID = parent.editingThoughtID
-            guard editingID != lastKeyboardAvoidanceEditingID || parent.keyboardHeight != lastKeyboardAvoidanceHeight else { return }
-            lastKeyboardAvoidanceEditingID = editingID
-            lastKeyboardAvoidanceHeight = parent.keyboardHeight
+        @objc private func handleKeyboardWillChangeFrame(_ notification: Notification) {
+            guard
+                let userInfo = notification.userInfo,
+                let endFrameScreen = userInfo[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect
+            else { return }
 
-            if let editingID {
-                ensureBubbleVisibleAboveKeyboard(id: editingID)
+            latestKeyboardFrameInScreen = endFrameScreen
+
+            guard let activeEditingID else { return }
+            let duration = (userInfo[UIResponder.keyboardAnimationDurationUserInfoKey] as? NSNumber)?.doubleValue ?? 0.25
+            let rawCurve = (userInfo[UIResponder.keyboardAnimationCurveUserInfoKey] as? NSNumber)?.uintValue ?? 7
+            let options = UIView.AnimationOptions(rawValue: rawCurve << 16).union(.beginFromCurrentState)
+            ensureBubbleAboveKeyboardIfNeeded(
+                id: activeEditingID,
+                duration: duration,
+                options: options
+            )
+        }
+
+        @objc private func handleKeyboardWillHide(_ notification: Notification) {
+            latestKeyboardFrameInScreen = nil
+        }
+
+        func setActiveEditingBubble(_ id: UUID?) {
+            activeEditingID = id
+            (scrollView as? CenteringScrollView)?.suppressAutoScrollToFirstResponder = (id != nil)
+            parent.editingThoughtID = id
+
+            if let id {
+                ensureBubbleAboveKeyboardIfNeeded(
+                    id: id,
+                    duration: 0.25,
+                    options: [.curveEaseOut, .beginFromCurrentState]
+                )
             }
         }
 
-        private func ensureBubbleVisibleAboveKeyboard(id: UUID) {
+        func handleBoundsChangedWhileEditing(id: UUID) {
+            guard activeEditingID == id else { return }
+            ensureBubbleAboveKeyboardIfNeeded(
+                id: id,
+                duration: 0.15,
+                options: [.curveEaseOut, .beginFromCurrentState]
+            )
+        }
+
+        private func ensureBubbleAboveKeyboardIfNeeded(
+            id: UUID,
+            duration: TimeInterval,
+            options: UIView.AnimationOptions
+        ) {
             guard
-                parent.keyboardHeight > 0,
                 let scrollView,
-                let bubble = bubbleViews[id]
+                let window = scrollView.window,
+                let keyboardFrame = latestKeyboardFrameInScreen
             else { return }
 
+            let keyboardFrameInWindow = window.convert(keyboardFrame, from: nil)
+            let keyboardTop = scrollView.convert(keyboardFrameInWindow, from: window).minY
+            ensureBubbleAbove(
+                keyboardTop: keyboardTop,
+                id: id,
+                duration: duration,
+                options: options
+            )
+        }
+
+        private func ensureBubbleAbove(
+            keyboardTop: CGFloat,
+            id: UUID,
+            duration: TimeInterval,
+            options: UIView.AnimationOptions
+        ) {
+            guard let scrollView, let bubble = bubbleViews[id] else { return }
+
             let bubbleFrame = bubble.convert(bubble.bounds, to: scrollView)
-            let visibleBottom = scrollView.bounds.height - parent.keyboardHeight - 20
+            let visibleBottom = keyboardTop - 20
             guard bubbleFrame.maxY > visibleBottom else { return }
 
             let deltaY = bubbleFrame.maxY - visibleBottom
             let maxOffsetY = max(0, scrollView.contentSize.height - scrollView.bounds.height)
-            let targetOffset = CGPoint(
-                x: scrollView.contentOffset.x,
-                y: min(maxOffsetY, scrollView.contentOffset.y + deltaY)
-            )
-            guard abs(targetOffset.y - scrollView.contentOffset.y) > 0.5 else { return }
-            scrollView.setContentOffset(targetOffset, animated: true)
+            let targetY = min(maxOffsetY, scrollView.contentOffset.y + deltaY)
+            guard abs(targetY - scrollView.contentOffset.y) > 0.5 else { return }
+
+            UIView.animate(withDuration: duration, delay: 0, options: options) {
+                scrollView.contentOffset.y = targetY
+            } completion: { _ in
+                self.updateIndicator(scrollView)
+                self.emitViewport(scrollView)
+            }
         }
 
         func centerCanvas(animated: Bool) {
@@ -886,6 +966,9 @@ private struct ZoomableCanvasView: UIViewRepresentable {
             let activeIDs = Set(thoughts.map(\.id))
 
             for (id, view) in bubbleViews where !activeIDs.contains(id) {
+                if activeEditingID == id {
+                    setActiveEditingBubble(nil)
+                }
                 view.removeFromSuperview()
                 bubbleViews.removeValue(forKey: id)
             }
@@ -900,15 +983,21 @@ private struct ZoomableCanvasView: UIViewRepresentable {
                 } else {
                     bubble = ThoughtBubbleView()
                     bubble.onBeginEditing = { [weak self] id in
-                        guard let self else { return }
-                        self.parent.editingThoughtID = id
-                        self.ensureBubbleVisibleAboveKeyboard(id: id)
+                        self?.setActiveEditingBubble(id)
+                    }
+                    bubble.onCancelEditing = { [weak self] id in
+                        guard let self, self.activeEditingID == id else { return }
+                        self.setActiveEditingBubble(nil)
                     }
                     bubble.onCommitText = { [weak self] id, text in
-                        self?.parent.onCommitThoughtEdit(id, text)
+                        guard let self else { return }
+                        self.parent.onCommitThoughtEdit(id, text)
+                        if self.activeEditingID == id {
+                            self.setActiveEditingBubble(nil)
+                        }
                     }
                     bubble.onBoundsChangedWhileEditing = { [weak self] id in
-                        self?.ensureBubbleVisibleAboveKeyboard(id: id)
+                        self?.handleBoundsChangedWhileEditing(id: id)
                     }
                     bubble.onToggleSeal = { [weak self] id in
                         guard let self, let current = self.parent.thoughts.first(where: { $0.id == id }) else { return }
@@ -939,6 +1028,7 @@ private final class CanvasContainerView: UIView {}
 
 private final class ThoughtBubbleView: UIView, UIContextMenuInteractionDelegate, UIGestureRecognizerDelegate, UITextViewDelegate {
     var onBeginEditing: ((UUID) -> Void)?
+    var onCancelEditing: ((UUID) -> Void)?
     var onCommitText: ((UUID, String) -> Void)?
     var onBoundsChangedWhileEditing: ((UUID) -> Void)?
     var onToggleSeal: ((UUID) -> Void)?
@@ -959,6 +1049,8 @@ private final class ThoughtBubbleView: UIView, UIContextMenuInteractionDelegate,
     private var dragStartCenter: CGPoint = .zero
     private var tapGestureRecognizer: UITapGestureRecognizer?
     private var panGestureRecognizer: UIPanGestureRecognizer?
+    private var contextMenuInteraction: UIContextMenuInteraction?
+    private var isContextMenuInteractionAttached = false
 
     private var traceDisplayLink: CADisplayLink?
     private var traceStartTime: CFTimeInterval = 0
@@ -1007,7 +1099,9 @@ private final class ThoughtBubbleView: UIView, UIContextMenuInteractionDelegate,
         }
 
         let interaction = UIContextMenuInteraction(delegate: self)
+        contextMenuInteraction = interaction
         addInteraction(interaction)
+        isContextMenuInteractionAttached = true
 
         let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap))
         tapGestureRecognizer = tap
@@ -1086,6 +1180,7 @@ private final class ThoughtBubbleView: UIView, UIContextMenuInteractionDelegate,
         textView.isHidden = false
         tapGestureRecognizer?.isEnabled = false
         panGestureRecognizer?.isEnabled = false
+        detachContextMenuInteraction()
         recalculateLayout()
         superview?.bringSubviewToFront(self)
 
@@ -1093,6 +1188,7 @@ private final class ThoughtBubbleView: UIView, UIContextMenuInteractionDelegate,
         if let range = textView.textRange(from: end, to: end) {
             textView.selectedTextRange = range
         }
+        onBeginEditing?(thoughtID)
         guard textView.becomeFirstResponder() else {
             isEditingInPlace = false
             label.isHidden = false
@@ -1100,10 +1196,23 @@ private final class ThoughtBubbleView: UIView, UIContextMenuInteractionDelegate,
             textView.text = ""
             tapGestureRecognizer?.isEnabled = true
             panGestureRecognizer?.isEnabled = true
+            attachContextMenuInteraction()
             recalculateLayout()
+            onCancelEditing?(thoughtID)
             return
         }
-        onBeginEditing?(thoughtID)
+    }
+
+    private func detachContextMenuInteraction() {
+        guard isContextMenuInteractionAttached, let contextMenuInteraction else { return }
+        removeInteraction(contextMenuInteraction)
+        isContextMenuInteractionAttached = false
+    }
+
+    private func attachContextMenuInteraction() {
+        guard !isContextMenuInteractionAttached, let contextMenuInteraction else { return }
+        addInteraction(contextMenuInteraction)
+        isContextMenuInteractionAttached = true
     }
 
     private func recalculateLayout() {
@@ -1163,6 +1272,7 @@ private final class ThoughtBubbleView: UIView, UIContextMenuInteractionDelegate,
         textView.isHidden = true
         tapGestureRecognizer?.isEnabled = true
         panGestureRecognizer?.isEnabled = true
+        attachContextMenuInteraction()
         recalculateLayout()
 
         if let thoughtID {
