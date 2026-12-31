@@ -1,90 +1,119 @@
-name: Build (unsigned .ipa + TrollStore .tipa)
+name: Build Thoughts
 
 on:
-  push:
-    branches: [main]
-  pull_request:
   workflow_dispatch:
-
-concurrency:
-  group: build-${{ github.ref }}
-  cancel-in-progress: true
+    inputs:
+      configuration:
+        description: "Xcode build configuration"
+        type: choice
+        default: Release
+        options:
+          - Release
+          - Debug
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
 
 jobs:
   build:
-    name: Build Thoughts (no code signing)
-    runs-on: macos-15
-    timeout-minutes: 25
+    runs-on: macos-latest
+    permissions:
+      contents: write # Only needed if publishing GitHub Releases on tags
+
+    env:
+      CONFIG: ${{ inputs.configuration || 'Release' }}
+      SCHEME: Thoughts
+      PROJECT: Thoughts.xcodeproj
+      APP_NAME: Thoughts
+      DIST: build
+      DERIVED_DATA: build/DerivedData
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Select Xcode
+      - name: Check Xcode / install build tools
         run: |
+          set -euo pipefail
           xcodebuild -version
-          sudo xcode-select -s "/Applications/Xcode.app"
+          brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
+          brew list ldid >/dev/null 2>&1 || brew install ldid
 
-      - name: Install tools
-        # xcodegen: generates Thoughts.xcodeproj from project.yml
-        # ldid:     fake-signs binaries for the TrollStore .tipa
-        run: brew install xcodegen ldid
-
-      - name: Generate Xcode project
-        run: xcodegen generate
-
-      - name: Build app (unsigned, device arch)
+      - name: Generate Xcode project if missing
         run: |
-          set -o pipefail
+          set -euo pipefail
+          if [ ! -d "$PROJECT" ]; then
+            xcodegen generate
+          fi
+
+      - name: Build unsigned iOS app
+        run: |
+          set -euo pipefail
           xcodebuild \
-            -project Thoughts.xcodeproj \
-            -scheme Thoughts \
-            -configuration Release \
+            -project "$PROJECT" \
+            -scheme "$SCHEME" \
+            -configuration "$CONFIG" \
             -destination "generic/platform=iOS" \
-            -derivedDataPath build \
+            -derivedDataPath "$DERIVED_DATA" \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
             build
 
-      - name: Package unsigned .ipa (LiveContainer / sideloading)
+      - name: Package unsigned .ipa and fake-signed .tipa
         run: |
-          APP="build/Build/Products/Release-iphoneos/Thoughts.app"
-          rm -rf stage-ipa
-          mkdir -p stage-ipa/Payload
-          cp -R "$APP" stage-ipa/Payload/
-          ( cd stage-ipa && zip -qry "../Thoughts-unsigned.ipa" Payload )
-          unzip -l Thoughts-unsigned.ipa
+          set -euo pipefail
+          APP="${DERIVED_DATA}/Build/Products/${CONFIG}-iphoneos/${APP_NAME}.app"
+          [ -d "$APP" ] || { echo "error: built app not found at $APP"; exit 1; }
 
-      - name: Package fake-signed .tipa (TrollStore, via ldid)
-        run: |
-          APP="build/Build/Products/Release-iphoneos/Thoughts.app"
-          rm -rf stage-tipa
-          mkdir -p stage-tipa/Payload
-          cp -R "$APP" stage-tipa/Payload/
+          rm -rf \
+            "$DIST/stage-ipa" \
+            "$DIST/stage-tipa" \
+            "$DIST/${APP_NAME}.ipa" \
+            "$DIST/${APP_NAME}.tipa"
+          mkdir -p "$DIST"
 
-          # Fake-sign every Mach-O in the bundle (main binary now;
-          # frameworks/extensions later, if any are ever added).
-          find stage-tipa/Payload -type f -print0 |
-            while IFS= read -r -d '' f; do
-              if file "$f" | grep -q "Mach-O"; then
-                ldid -S "$f"
-              fi
-            done
+          echo "==> Packaging unsigned .ipa"
+          mkdir -p "$DIST/stage-ipa/Payload"
+          cp -R "$APP" "$DIST/stage-ipa/Payload/"
+          ( cd "$DIST/stage-ipa" && zip -qry "../${APP_NAME}.ipa" Payload )
+          rm -rf "$DIST/stage-ipa"
 
-          ( cd stage-tipa && zip -qry "../Thoughts.tipa" Payload )
-          unzip -l Thoughts.tipa
+          echo "==> Packaging fake-signed .tipa"
+          mkdir -p "$DIST/stage-tipa/Payload"
+          cp -R "$APP" "$DIST/stage-tipa/Payload/"
 
-      - name: Upload unsigned .ipa
+          if command -v ldid >/dev/null 2>&1; then
+            find "$DIST/stage-tipa/Payload" -type f -print0 |
+              while IFS= read -r -d '' f; do
+                if file "$f" | grep -q "Mach-O"; then
+                  ldid -S "$f"
+                fi
+              done
+          else
+            echo "    (skipping ldid fake-signing)"
+          fi
+
+          ( cd "$DIST/stage-tipa" && zip -qry "../${APP_NAME}.tipa" Payload )
+          rm -rf "$DIST/stage-tipa"
+
+          ls -lh "$DIST"/*.ipa "$DIST"/*.tipa
+
+      - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: Thoughts-unsigned-ipa
-          path: Thoughts-unsigned.ipa
+          name: Thoughts-${{ env.CONFIG }}
+          path: |
+            build/Thoughts.ipa
+            build/Thoughts.tipa
           if-no-files-found: error
 
-      - name: Upload TrollStore .tipa
-        uses: actions/upload-artifact@v4
+      - name: Publish GitHub Release on tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
         with:
-          name: Thoughts-trollstore-tipa
-          path: Thoughts.tipa
-          if-no-files-found: error
+          files: |
+            build/Thoughts.ipa
+            build/Thoughts.tipa
