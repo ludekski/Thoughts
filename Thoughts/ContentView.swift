@@ -21,7 +21,7 @@ private final class BubbleIndicatorController {
 /// Freeform zoomable canvas for Thoughts.
 /// - Pinch to zoom, drag to pan across a centered world container.
 /// - Tap empty canvas to open the inline composer at that canvas point.
-/// - Drag a bubble to reposition it; long-press for a bubble-anchored Delete menu.
+/// - Drag a bubble to reposition it; long-press for Seal/Unseal and Delete.
 struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
 
@@ -62,7 +62,11 @@ struct ContentView: View {
                         }
                     },
                     onEditThought: { thought in
+                        guard !thought.isSealed else { return }
                         startEditing(at: thought.position, existingThought: thought)
+                    },
+                    onToggleSeal: { thought in
+                        toggleSeal(thought)
                     },
                     onDeleteThought: { thought in
                         deleteThought(thought)
@@ -201,6 +205,7 @@ struct ContentView: View {
 
     private func startEditing(at canvasPoint: CGPoint, existingThought: Thought?) {
         if let existingThought {
+            guard !existingThought.isSealed else { return }
             editingThoughtID = existingThought.id
             draft = existingThought.text
             pendingPosition = existingThought.position
@@ -229,6 +234,18 @@ struct ContentView: View {
         draft = ""
         isEditing = false
         draftFieldFocused = false
+    }
+
+    private func toggleSeal(_ thought: Thought) {
+        guard let index = thoughts.firstIndex(where: { $0.id == thought.id }) else { return }
+        let nextSealed = !thoughts[index].isSealed
+        thoughts[index].isSealed = nextSealed
+        if nextSealed && editingThoughtID == thought.id {
+            editingThoughtID = nil
+            draft = ""
+            isEditing = false
+            draftFieldFocused = false
+        }
     }
 
     private func deleteThought(_ thought: Thought) {
@@ -415,7 +432,6 @@ private final class BubbleIndicatorView: UIView {
         sphereLayer.cornerRadius = radius
         sphereLayer.shadowPath = UIBezierPath(ovalIn: CGRect(origin: .zero, size: sphereRect.size)).cgPath
 
-        // Subtle 3D tilt following canvas position.
         var perspective = CATransform3DIdentity
         perspective.m34 = -1.0 / 260.0
         let tiltX = -normalizedOffset.y * 0.24
@@ -437,7 +453,6 @@ private final class BubbleIndicatorView: UIView {
             ovalIn: CGRect(origin: .zero, size: sphereRect.size).insetBy(dx: inset, dy: inset)
         ).cgPath
 
-        // 0 at canvas center, 1 at corners.
         let magnitude = min(1.0, hypot(normalizedOffset.x, normalizedOffset.y) / sqrt(2.0))
         let morph = smoothstep(0.0, 0.85, magnitude)
 
@@ -446,14 +461,12 @@ private final class BubbleIndicatorView: UIView {
             smoothedAngle += shortestAngleDelta(from: smoothedAngle, to: targetAngle) * 0.35
         }
 
-        // Keep travel bounded inside the rim so corners never clip.
         let maxTravel = max(0, radius * 0.24)
         let travelCenter = CGPoint(
             x: radius + normalizedOffset.x * maxTravel,
             y: radius + normalizedOffset.y * maxTravel
         )
 
-        // Single stroke: round dot at morph == 0 -> curved specular arc as morph -> 1.
         let dotDiameter = max(5.0, radius * 0.28)
         let arcRadius = max(0.5, radius * 0.52 * morph)
         let arcSpan = max(0.001, CGFloat.pi * 0.44 * morph)
@@ -472,7 +485,6 @@ private final class BubbleIndicatorView: UIView {
             clockwise: true
         ).cgPath
 
-        // Radial gradient & shadow move continuously with the highlight.
         let gradX = min(max(0.5 + normalizedOffset.x * 0.26, 0.24), 0.76)
         let gradY = min(max(0.5 + normalizedOffset.y * 0.26, 0.24), 0.76)
         glassGradientLayer.startPoint = CGPoint(x: gradX, y: gradY)
@@ -547,6 +559,7 @@ private struct ZoomableCanvasView: UIViewRepresentable {
     let onViewportChange: (CanvasViewport) -> Void
     let onCanvasTap: (CGPoint) -> Void
     let onEditThought: (Thought) -> Void
+    let onToggleSeal: (Thought) -> Void
     let onDeleteThought: (Thought) -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -654,7 +667,7 @@ private struct ZoomableCanvasView: UIViewRepresentable {
             currentZoomScale = scale
             let rasterScale = scale * effectiveScreenScale(for: scrollView)
             for bubble in bubbleViews.values {
-                bubble.updateContentScale(rasterScale)
+                bubble.updateContentScale(rasterScale, zoomScale: scale)
             }
             updateIndicator(scrollView)
             emitViewport(scrollView)
@@ -698,14 +711,6 @@ private struct ZoomableCanvasView: UIViewRepresentable {
             let offsetX = max(0, (parent.canvasSize.width - scrollView.bounds.width) / 2)
             let offsetY = max(0, (parent.canvasSize.height - scrollView.bounds.height) / 2)
             return CGPoint(x: offsetX, y: offsetY)
-        }
-
-        private func canvasCenter(from scrollView: UIScrollView) -> CGPoint {
-            let zoom = max(0.01, scrollView.zoomScale)
-            return CGPoint(
-                x: (scrollView.contentOffset.x + scrollView.bounds.width * 0.5) / zoom,
-                y: (scrollView.contentOffset.y + scrollView.bounds.height * 0.5) / zoom
-            )
         }
 
         private func minMaxClamped(_ point: CGPoint, maxX: CGFloat, maxY: CGFloat) -> CGPoint {
@@ -753,7 +758,7 @@ private struct ZoomableCanvasView: UIViewRepresentable {
                 let rasterScale = self.effectiveScreenScale(for: scrollView)
                 self.currentZoomScale = 1.0
                 for bubble in self.bubbleViews.values {
-                    bubble.updateContentScale(rasterScale)
+                    bubble.updateContentScale(rasterScale, zoomScale: 1.0)
                 }
                 self.updateIndicator(scrollView)
                 self.emitViewport(scrollView)
@@ -849,6 +854,10 @@ private struct ZoomableCanvasView: UIViewRepresentable {
                         guard let self, let current = self.parent.thoughts.first(where: { $0.id == id }) else { return }
                         self.parent.onEditThought(current)
                     }
+                    bubble.onToggleSeal = { [weak self] id in
+                        guard let self, let current = self.parent.thoughts.first(where: { $0.id == id }) else { return }
+                        self.parent.onToggleSeal(current)
+                    }
                     bubble.onDelete = { [weak self] id in
                         guard let self, let current = self.parent.thoughts.first(where: { $0.id == id }) else { return }
                         self.parent.onDeleteThought(current)
@@ -862,7 +871,7 @@ private struct ZoomableCanvasView: UIViewRepresentable {
                 }
 
                 bubble.configure(with: thought)
-                bubble.updateContentScale(rasterScale)
+                bubble.updateContentScale(rasterScale, zoomScale: activeZoomScale)
             }
         }
     }
@@ -870,16 +879,31 @@ private struct ZoomableCanvasView: UIViewRepresentable {
 
 private final class CanvasContainerView: UIView {}
 
-// MARK: - Bubble View with Anchored Context Menu & Drag
+// MARK: - Bubble View with Seal Trace, Context Menu & Drag
 
-private final class ThoughtBubbleView: UIView, UIContextMenuInteractionDelegate {
+private final class ThoughtBubbleView: UIView, UIContextMenuInteractionDelegate, UIGestureRecognizerDelegate {
     var onTap: ((UUID) -> Void)?
+    var onToggleSeal: ((UUID) -> Void)?
     var onDelete: ((UUID) -> Void)?
     var onPositionChanged: ((UUID, CGPoint) -> Void)?
 
     private var thoughtID: UUID?
+    private var isSealed = false
+    private var didCommitActionInMenu = false
+    private var isMenuPresented = false
+    private var isTracingSealOnHold = false
+    private var currentZoomScale: CGFloat = 1.0
+
     private let label = UILabel()
+    private let sealBorderLayer = CAShapeLayer()
     private var dragStartCenter: CGPoint = .zero
+
+    private var traceDisplayLink: CADisplayLink?
+    private var traceStartTime: CFTimeInterval = 0
+    private var traceDuration: CFTimeInterval = 0.7
+    private var traceFrom: CGFloat = 0
+    private var traceTo: CGFloat = 0
+    private var traceCurrent: CGFloat = 0
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -887,10 +911,24 @@ private final class ThoughtBubbleView: UIView, UIContextMenuInteractionDelegate 
         layer.cornerRadius = 16
         layer.cornerCurve = .continuous
 
+        sealBorderLayer.fillColor = UIColor.clear.cgColor
+        sealBorderLayer.lineCap = .round
+        sealBorderLayer.lineJoin = .round
+        sealBorderLayer.strokeEnd = 0
+        layer.addSublayer(sealBorderLayer)
+
         label.numberOfLines = 0
         label.font = .preferredFont(forTextStyle: .body)
         label.textColor = .label
         addSubview(label)
+
+        applyColors()
+
+        if #available(iOS 17.0, *) {
+            registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: Self, _) in
+                self.applyColors()
+            }
+        }
 
         let interaction = UIContextMenuInteraction(delegate: self)
         addInteraction(interaction)
@@ -899,7 +937,12 @@ private final class ThoughtBubbleView: UIView, UIContextMenuInteractionDelegate 
         addGestureRecognizer(tap)
 
         let pan = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
+        pan.delegate = self
         addGestureRecognizer(pan)
+    }
+
+    deinit {
+        stopTraceLink()
     }
 
     @available(*, unavailable)
@@ -907,8 +950,23 @@ private final class ThoughtBubbleView: UIView, UIContextMenuInteractionDelegate 
         fatalError("init(coder:) has not been implemented")
     }
 
+    @available(iOS, introduced: 13.0, deprecated: 17.0, message: "Use registerForTraitChanges on iOS 17+")
+    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        if traitCollection.hasDifferentColorAppearance(comparedTo: previousTraitCollection) {
+            applyColors()
+        }
+    }
+
+    private func applyColors() {
+        let labelColor = UIColor.label.resolvedColor(with: traitCollection)
+        sealBorderLayer.strokeColor = labelColor.cgColor
+    }
+
     func configure(with thought: Thought) {
         thoughtID = thought.id
+        let previousSealed = isSealed
+        isSealed = thought.isSealed
         label.text = thought.text
 
         let horizontalPadding: CGFloat = 32
@@ -927,12 +985,31 @@ private final class ThoughtBubbleView: UIView, UIContextMenuInteractionDelegate 
             height: height - verticalPadding
         )
         center = thought.position
+
+        updateSealPath()
+        updateSealLineWidth()
+
+        if previousSealed != isSealed {
+            let targetStrokeEnd: CGFloat = isSealed ? 1.0 : 0.0
+            let hasMatchingTrace = traceDisplayLink != nil && abs(traceTo - targetStrokeEnd) < 0.01
+            if !hasMatchingTrace {
+                stopTraceLink()
+                setStrokeEndImmediate(targetStrokeEnd)
+            }
+        } else if traceDisplayLink == nil && !isMenuPresented {
+            setStrokeEndImmediate(isSealed ? 1.0 : 0.0)
+        }
     }
 
-    func updateContentScale(_ scale: CGFloat) {
+    func updateContentScale(_ scale: CGFloat, zoomScale: CGFloat? = nil) {
         let clampedScale = max(1.0, scale)
+        if let zoomScale {
+            currentZoomScale = max(0.01, zoomScale)
+        }
         contentScaleFactor = clampedScale
         label.contentScaleFactor = clampedScale
+        sealBorderLayer.contentsScale = clampedScale
+        updateSealLineWidth()
         for subview in subviews {
             subview.contentScaleFactor = clampedScale
             subview.setNeedsDisplay()
@@ -940,8 +1017,80 @@ private final class ThoughtBubbleView: UIView, UIContextMenuInteractionDelegate 
         setNeedsDisplay()
     }
 
+    private func updateSealLineWidth() {
+        let zoomCompensation = currentZoomScale < 1.0 ? min(1.8, 1.0 / sqrt(currentZoomScale)) : 1.0
+        sealBorderLayer.lineWidth = 4.0 * zoomCompensation
+    }
+
+    private func updateSealPath() {
+        let inset: CGFloat = 1.0
+        let rect = bounds.insetBy(dx: inset, dy: inset)
+        let path = UIBezierPath(roundedRect: rect, cornerRadius: 16)
+        sealBorderLayer.frame = bounds
+        sealBorderLayer.path = path.cgPath
+    }
+
+    private func setStrokeEndImmediate(_ value: CGFloat) {
+        traceCurrent = value
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        sealBorderLayer.strokeEnd = value
+        CATransaction.commit()
+    }
+
+    private func startTrace(to target: CGFloat, duration: CFTimeInterval) {
+        stopTraceLink()
+        traceFrom = traceCurrent
+        traceTo = target
+        traceDuration = duration
+        traceStartTime = CACurrentMediaTime()
+
+        let link = CADisplayLink(target: self, selector: #selector(stepTrace(_:)))
+        link.add(to: .main, forMode: .common)
+        traceDisplayLink = link
+    }
+
+    private func stopTraceLink() {
+        traceDisplayLink?.invalidate()
+        traceDisplayLink = nil
+    }
+
+    @objc private func stepTrace(_ link: CADisplayLink) {
+        let elapsed = CACurrentMediaTime() - traceStartTime
+        let rawT = min(max(elapsed / traceDuration, 0), 1)
+        let eased = rawT * rawT * (3.0 - 2.0 * rawT)
+        let value = traceFrom + (traceTo - traceFrom) * eased
+        setStrokeEndImmediate(value)
+
+        if rawT >= 1 {
+            stopTraceLink()
+        }
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        super.touchesBegan(touches, with: event)
+        guard !isMenuPresented, !isSealed else { return }
+        didCommitActionInMenu = false
+        isTracingSealOnHold = true
+        startTrace(to: 1.0, duration: 0.72)
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        super.touchesEnded(touches, with: event)
+        guard !isMenuPresented, !didCommitActionInMenu, !isSealed else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.isMenuPresented, !self.didCommitActionInMenu, !self.isSealed else { return }
+            self.isTracingSealOnHold = false
+            self.startTrace(to: 0.0, duration: 0.24)
+        }
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        super.touchesCancelled(touches, with: event)
+    }
+
     @objc private func handleTap() {
-        guard let thoughtID else { return }
+        guard !isSealed, let thoughtID else { return }
         onTap?(thoughtID)
     }
 
@@ -951,12 +1100,16 @@ private final class ThoughtBubbleView: UIView, UIContextMenuInteractionDelegate 
 
         switch gesture.state {
         case .began:
+            stopTraceLink()
             dragStartCenter = center
             superview.bringSubviewToFront(self)
         case .changed:
             center = CGPoint(x: dragStartCenter.x + translation.x, y: dragStartCenter.y + translation.y)
         case .ended, .cancelled:
             onPositionChanged?(thoughtID, center)
+            if !isMenuPresented {
+                setStrokeEndImmediate(isSealed ? 1.0 : 0.0)
+            }
         default:
             break
         }
@@ -967,15 +1120,71 @@ private final class ThoughtBubbleView: UIView, UIContextMenuInteractionDelegate 
         configurationForMenuAtLocation location: CGPoint
     ) -> UIContextMenuConfiguration? {
         guard let thoughtID else { return nil }
+        let currentlySealed = isSealed
         return UIContextMenuConfiguration(identifier: thoughtID as NSCopying, previewProvider: nil) { [weak self] _ in
-            let delete = UIAction(
+            let sealTitle = currentlySealed ? "Unseal" : "Seal"
+            let sealImage = UIImage(systemName: currentlySealed ? "lock.open" : "lock")
+            let sealAction = UIAction(title: sealTitle, image: sealImage) { [weak self] _ in
+                guard let self else { return }
+                self.didCommitActionInMenu = true
+                if currentlySealed {
+                    // Unravel only when the user actually chooses Unseal.
+                    self.startTrace(to: 0.0, duration: 0.35)
+                }
+                self.onToggleSeal?(thoughtID)
+            }
+
+            let deleteAction = UIAction(
                 title: "Delete",
                 image: UIImage(systemName: "trash"),
                 attributes: .destructive
-            ) { _ in
-                self?.onDelete?(thoughtID)
+            ) { [weak self] _ in
+                guard let self else { return }
+                self.didCommitActionInMenu = true
+                self.onDelete?(thoughtID)
             }
-            return UIMenu(children: [delete])
+
+            return UIMenu(children: [sealAction, deleteAction])
+        }
+    }
+
+    func contextMenuInteraction(
+        _ interaction: UIContextMenuInteraction,
+        willDisplayMenuFor configuration: UIContextMenuConfiguration,
+        animator: UIContextMenuInteractionAnimating?
+    ) {
+        isMenuPresented = true
+        if isSealed {
+            isTracingSealOnHold = false
+            stopTraceLink()
+            setStrokeEndImmediate(1.0)
+        } else if traceDisplayLink == nil && abs(traceCurrent - 1.0) > 0.01 {
+            isTracingSealOnHold = true
+            startTrace(to: 1.0, duration: 0.28)
+        }
+    }
+
+    func contextMenuInteraction(
+        _ interaction: UIContextMenuInteraction,
+        willEndFor configuration: UIContextMenuConfiguration,
+        animator: UIContextMenuInteractionAnimating?
+    ) {
+        animator?.addCompletion { [weak self] in
+            guard let self else { return }
+            self.isMenuPresented = false
+            self.isTracingSealOnHold = false
+
+            if self.didCommitActionInMenu {
+                if !self.isSealed && self.traceDisplayLink == nil {
+                    self.setStrokeEndImmediate(0.0)
+                }
+            } else {
+                let settledTarget: CGFloat = self.isSealed ? 1.0 : 0.0
+                if abs(self.traceCurrent - settledTarget) > 0.01 {
+                    self.startTrace(to: settledTarget, duration: 0.24)
+                }
+            }
+            self.didCommitActionInMenu = false
         }
     }
 
