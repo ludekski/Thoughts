@@ -1092,6 +1092,10 @@ private struct ZoomableCanvasView: UIViewRepresentable {
         private var circleDragStartLocation: CGPoint = .zero
         private var circleDragStartCenters: [UUID: CGPoint] = [:]
         private var proximityLinkLayer: CAShapeLayer?
+        private let proximityAppearGenerator = UIImpactFeedbackGenerator(style: .rigid)
+        private let proximitySliderGenerator = UISelectionFeedbackGenerator()
+        private var isProximityLineVisible = false
+        private var lastProximityOpacityStep: Int?
         private var resetAnimation: ResetAnimation?
         private var activeEditingID: UUID?
         private var latestKeyboardFrameInScreen: CGRect?
@@ -1542,11 +1546,25 @@ private struct ZoomableCanvasView: UIViewRepresentable {
             }
 
             let labelColor = UIColor.label.resolvedColor(with: containerView.traitCollection)
+            let opacity = 0.18 + 0.32 * strongestProximity
+            let step = Int((strongestProximity * 8.0).rounded())
+
+            if !isProximityLineVisible {
+                isProximityLineVisible = true
+                lastProximityOpacityStep = step
+                proximityAppearGenerator.impactOccurred(intensity: 1.0)
+                proximityAppearGenerator.prepare()
+                proximitySliderGenerator.prepare()
+            } else if lastProximityOpacityStep != step {
+                lastProximityOpacityStep = step
+                proximitySliderGenerator.selectionChanged()
+                proximitySliderGenerator.prepare()
+            }
 
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             layer.contentsScale = rasterScale
-            layer.strokeColor = labelColor.withAlphaComponent(0.18 + 0.32 * strongestProximity).cgColor
+            layer.strokeColor = labelColor.withAlphaComponent(opacity).cgColor
             layer.lineWidth = max(1.2, 2.0 / max(0.35, min(activeZoom, 2.0)))
             layer.path = path.cgPath
             CATransaction.commit()
@@ -1555,11 +1573,18 @@ private struct ZoomableCanvasView: UIViewRepresentable {
         private func clearProximityLinkLine() {
             proximityLinkLayer?.removeFromSuperlayer()
             proximityLinkLayer = nil
+            isProximityLineVisible = false
+            lastProximityOpacityStep = nil
         }
 
         private func handleBubbleDragBegan(id: UUID) {
             groupDragAnchorID = id
             groupDragStartCenters.removeAll()
+
+            if !parent.isGroupingMode {
+                proximityAppearGenerator.prepare()
+                proximitySliderGenerator.prepare()
+            }
 
             guard parent.isGroupingMode,
                   let dragged = parent.thoughts.first(where: { $0.id == id }),
