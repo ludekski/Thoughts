@@ -41,6 +41,7 @@ struct ContentView: View {
     @State private var hasLoaded = false
     @State private var isEditing = false
     @State private var isGroupingMode = false
+    @State private var isHapticsEnabled = true
     @State private var draft = ""
     @State private var pendingPosition = CGPoint(x: 2000, y: 2000)
     @State private var editingThoughtID: UUID?
@@ -64,6 +65,7 @@ struct ContentView: View {
                     thoughts: $thoughts,
                     editingThoughtID: $editingThoughtID,
                     isGroupingMode: isGroupingMode,
+                    isHapticsEnabled: isHapticsEnabled,
                     canvasSize: canvasSize,
                     centerRequestID: centerRequestID,
                     indicatorController: indicatorController,
@@ -123,6 +125,10 @@ struct ContentView: View {
 
                 bottomLeftHUD
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+                    .zIndex(3)
+
+                topLeftHUD
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                     .zIndex(3)
             }
             .animation(.easeOut(duration: 0.15), value: isEditing)
@@ -194,6 +200,19 @@ struct ContentView: View {
             thoughts = clustered
             ThoughtStore.save(thoughts)
         }
+    }
+
+    private var topLeftHUD: some View {
+        HapticsButtonRepresentable(
+            isEnabled: isHapticsEnabled,
+            onToggleHaptics: {
+                isHapticsEnabled.toggle()
+            }
+        )
+        .frame(width: 48, height: 48)
+        .accessibilityLabel(isHapticsEnabled ? "Haptics enabled. Tap to turn off." : "Haptics off. Tap to turn on.")
+        .padding(.leading, 16)
+        .padding(.top, 10)
     }
 
     /// Inline composer anchored near the tapped canvas location.
@@ -602,6 +621,207 @@ private final class GroupingModeButtonView: UIView {
     }
 }
 
+// MARK: - Haptics Toggle Button (Top-Left)
+
+private struct HapticsButtonRepresentable: UIViewRepresentable {
+    let isEnabled: Bool
+    let onToggleHaptics: () -> Void
+
+    func makeUIView(context: Context) -> HapticsToggleButtonView {
+        let view = HapticsToggleButtonView()
+        view.onToggleHaptics = onToggleHaptics
+        return view
+    }
+
+    func updateUIView(_ uiView: HapticsToggleButtonView, context: Context) {
+        uiView.onToggleHaptics = onToggleHaptics
+        uiView.setHapticsEnabled(isEnabled)
+    }
+}
+
+private final class HapticsToggleButtonView: UIView {
+    var onToggleHaptics: (() -> Void)?
+
+    private let sphereDiameter: CGFloat = 34
+    private let sphereLayer = CALayer()
+    private let glassGradientLayer = CAGradientLayer()
+    private let outlineLayer = CAShapeLayer()
+    private let arcsLayer = CAShapeLayer()
+
+    private var isHapticsEnabled = true
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        isOpaque = false
+        clipsToBounds = false
+        isUserInteractionEnabled = true
+
+        setupLayers()
+        applyColors()
+
+        let tapRecognizer = UITapGestureRecognizer(target: self, action: #selector(handleTap))
+        tapRecognizer.cancelsTouchesInView = false
+        addGestureRecognizer(tapRecognizer)
+
+        if #available(iOS 17.0, *) {
+            registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: Self, _) in
+                self.applyColors()
+            }
+        }
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    @available(iOS, introduced: 13.0, deprecated: 17.0, message: "Use registerForTraitChanges on iOS 17+")
+    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        if traitCollection.hasDifferentColorAppearance(comparedTo: previousTraitCollection) {
+            applyColors()
+        }
+    }
+
+    override var intrinsicContentSize: CGSize {
+        CGSize(width: 48, height: 48)
+    }
+
+    private func setupLayers() {
+        sphereLayer.masksToBounds = false
+        layer.addSublayer(sphereLayer)
+
+        glassGradientLayer.type = .radial
+        glassGradientLayer.startPoint = CGPoint(x: 0.45, y: 0.35)
+        glassGradientLayer.endPoint = CGPoint(x: 1.0, y: 1.0)
+        glassGradientLayer.cornerCurve = .continuous
+        sphereLayer.addSublayer(glassGradientLayer)
+
+        outlineLayer.fillColor = UIColor.clear.cgColor
+        outlineLayer.lineCap = .round
+        sphereLayer.addSublayer(outlineLayer)
+
+        arcsLayer.fillColor = UIColor.clear.cgColor
+        arcsLayer.lineCap = .round
+        arcsLayer.lineJoin = .round
+        layer.addSublayer(arcsLayer)
+    }
+
+    private func applyColors() {
+        let labelColor = UIColor.label.resolvedColor(with: traitCollection)
+        let bgColor = UIColor.systemBackground.resolvedColor(with: traitCollection)
+        let secondaryBg = UIColor.secondarySystemBackground.resolvedColor(with: traitCollection)
+
+        // Plain circle outline at normal opacity when off; slightly crisper when on.
+        outlineLayer.strokeColor = labelColor.withAlphaComponent(isHapticsEnabled ? 0.65 : 0.24).cgColor
+        outlineLayer.lineWidth = isHapticsEnabled ? 2.0 : 1.6
+
+        arcsLayer.strokeColor = labelColor.withAlphaComponent(0.88).cgColor
+        arcsLayer.lineWidth = 1.75
+        arcsLayer.isHidden = !isHapticsEnabled
+
+        glassGradientLayer.colors = [
+            bgColor.withAlphaComponent(0.55).cgColor,
+            secondaryBg.withAlphaComponent(0.28).cgColor,
+            labelColor.withAlphaComponent(0.10).cgColor
+        ]
+        glassGradientLayer.locations = [0.0, 0.55, 1.0]
+
+        sphereLayer.shadowColor = labelColor.cgColor
+        sphereLayer.shadowOpacity = isHapticsEnabled ? 0.16 : 0.12
+        sphereLayer.shadowRadius = 5
+    }
+
+    func setHapticsEnabled(_ enabled: Bool) {
+        guard isHapticsEnabled != enabled else { return }
+        isHapticsEnabled = enabled
+        applyColors()
+        updateAppearance()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        updateAppearance()
+    }
+
+    private func updateAppearance() {
+        guard bounds.width > 0, bounds.height > 0 else { return }
+
+        let radius = sphereDiameter * 0.5
+        let sphereRect = CGRect(
+            x: (bounds.width - sphereDiameter) * 0.5 - 2,
+            y: (bounds.height - sphereDiameter) * 0.5,
+            width: sphereDiameter,
+            height: sphereDiameter
+        )
+        let localBounds = CGRect(origin: .zero, size: sphereRect.size)
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+
+        sphereLayer.frame = sphereRect
+        sphereLayer.cornerRadius = radius
+        sphereLayer.shadowPath = UIBezierPath(ovalIn: localBounds).cgPath
+        sphereLayer.shadowOffset = CGSize(width: 0, height: 2.0)
+
+        glassGradientLayer.frame = localBounds
+        glassGradientLayer.cornerRadius = radius
+
+        let inset = outlineLayer.lineWidth * 0.5
+        outlineLayer.frame = localBounds
+        outlineLayer.path = UIBezierPath(ovalIn: localBounds.insetBy(dx: inset, dy: inset)).cgPath
+
+        arcsLayer.frame = bounds
+        arcsLayer.isHidden = !isHapticsEnabled
+        if isHapticsEnabled {
+            let center = CGPoint(x: sphereRect.midX, y: sphereRect.midY)
+            let span: CGFloat = .pi * 0.22
+            let radii: [CGFloat] = [radius + 4.5, radius + 8.5]
+            let path = UIBezierPath()
+
+            for r in radii {
+                // Right side (2 arcs)
+                path.move(to: CGPoint(x: center.x + cos(-span) * r, y: center.y + sin(-span) * r))
+                path.addArc(withCenter: center, radius: r, startAngle: -span, endAngle: span, clockwise: true)
+
+                // Left side (2 arcs)
+                let leftCenterAngle = CGFloat.pi
+                path.move(to: CGPoint(x: center.x + cos(leftCenterAngle - span) * r, y: center.y + sin(leftCenterAngle - span) * r))
+                path.addArc(
+                    withCenter: center,
+                    radius: r,
+                    startAngle: leftCenterAngle - span,
+                    endAngle: leftCenterAngle + span,
+                    clockwise: true
+                )
+            }
+            arcsLayer.path = path.cgPath
+        } else {
+            arcsLayer.path = nil
+        }
+
+        CATransaction.commit()
+    }
+
+    @objc private func handleTap() {
+        let nextEnabled = !isHapticsEnabled
+        if nextEnabled {
+            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        }
+        UIView.animate(withDuration: 0.1, animations: {
+            self.sphereLayer.transform = CATransform3DMakeScale(0.92, 0.92, 1.0)
+            self.arcsLayer.transform = CATransform3DMakeScale(0.92, 0.92, 1.0)
+        }, completion: { _ in
+            UIView.animate(withDuration: 0.14) {
+                self.sphereLayer.transform = CATransform3DIdentity
+                self.arcsLayer.transform = CATransform3DIdentity
+            }
+        })
+        onToggleHaptics?()
+    }
+}
+
 // MARK: - Vector Bubble Indicator
 
 private struct BubbleIndicatorRepresentable: UIViewRepresentable {
@@ -993,6 +1213,7 @@ private struct ZoomableCanvasView: UIViewRepresentable {
     @Binding var thoughts: [Thought]
     @Binding var editingThoughtID: UUID?
     let isGroupingMode: Bool
+    let isHapticsEnabled: Bool
     let canvasSize: CGSize
     let centerRequestID: Int
     let indicatorController: BubbleIndicatorController
@@ -1520,7 +1741,7 @@ private struct ZoomableCanvasView: UIViewRepresentable {
             }
 
             guard !activeTargets.isEmpty else {
-                if !connectedProximityIDs.isEmpty {
+                if parent.isHapticsEnabled && !connectedProximityIDs.isEmpty {
                     let intensity = min(0.85, 0.55 + 0.15 * CGFloat(connectedProximityIDs.count - 1))
                     proximityDisconnectGenerator.impactOccurred(intensity: intensity)
                 }
@@ -1532,14 +1753,14 @@ private struct ZoomableCanvasView: UIViewRepresentable {
             let newlyConnected = currentIDs.subtracting(connectedProximityIDs)
             let newlyDisconnected = connectedProximityIDs.subtracting(currentIDs)
 
-            if !newlyConnected.isEmpty {
+            if parent.isHapticsEnabled && !newlyConnected.isEmpty {
                 let intensity = min(1.0, 0.75 + 0.15 * CGFloat(newlyConnected.count - 1))
                 proximityConnectGenerator.impactOccurred(intensity: intensity)
                 proximityConnectGenerator.prepare()
                 proximitySliderGenerator.prepare()
             }
 
-            if !newlyDisconnected.isEmpty {
+            if parent.isHapticsEnabled && !newlyDisconnected.isEmpty {
                 let intensity = min(0.85, 0.55 + 0.15 * CGFloat(newlyDisconnected.count - 1))
                 proximityDisconnectGenerator.impactOccurred(intensity: intensity)
                 proximityDisconnectGenerator.prepare()
@@ -1581,8 +1802,10 @@ private struct ZoomableCanvasView: UIViewRepresentable {
 
             if newlyConnected.isEmpty && newlyDisconnected.isEmpty {
                 if let previousStep = lastProximityOpacityStep, previousStep != step {
-                    proximitySliderGenerator.selectionChanged()
-                    proximitySliderGenerator.prepare()
+                    if parent.isHapticsEnabled {
+                        proximitySliderGenerator.selectionChanged()
+                        proximitySliderGenerator.prepare()
+                    }
                 }
             }
             lastProximityOpacityStep = step
@@ -1607,7 +1830,7 @@ private struct ZoomableCanvasView: UIViewRepresentable {
             groupDragAnchorID = id
             groupDragStartCenters.removeAll()
 
-            if !parent.isGroupingMode {
+            if !parent.isGroupingMode && parent.isHapticsEnabled {
                 proximityConnectGenerator.prepare()
                 proximityDisconnectGenerator.prepare()
                 proximitySliderGenerator.prepare()
