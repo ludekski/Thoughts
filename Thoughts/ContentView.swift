@@ -2,7 +2,7 @@
 //  ContentView.swift
 //  Thoughts
 //
-//  Created by GLM & Gemini on 12/29/26.
+//  Created by GLM & Gemini & Devin on 12/29/26.
 //
 //
 
@@ -177,10 +177,8 @@ struct ContentView: View {
         if nextActive {
             // Evaluate flat proximity clustering on entry; never auto-regroup outside grouping mode.
             let clustered = computeFlatClusters(for: thoughts, threshold: groupDistanceThreshold)
-            if clustered != thoughts {
-                thoughts = clustered
-                ThoughtStore.save(thoughts)
-            }
+            thoughts = clustered
+            ThoughtStore.save(thoughts)
         }
     }
 
@@ -329,6 +327,9 @@ private func computeFlatClusters(for thoughts: [Thought], threshold: CGFloat) ->
 
     var visited = Array(repeating: false, count: count)
     var updated = thoughts
+    for i in updated.indices {
+        updated[i].groupID = nil
+    }
 
     for i in 0..<count where !visited[i] {
         var queue = [i]
@@ -349,14 +350,10 @@ private func computeFlatClusters(for thoughts: [Thought], threshold: CGFloat) ->
         }
 
         if component.count >= 2 {
-            // Preserve an existing shared groupID if all members already share one, else mint a new UUID.
-            let existingIDs = Set(component.compactMap { thoughts[$0].groupID })
-            let groupID = (existingIDs.count == 1 ? existingIDs.first : nil) ?? UUID()
+            let groupID = UUID()
             for idx in component {
                 updated[idx].groupID = groupID
             }
-        } else {
-            updated[component[0]].groupID = nil
         }
     }
 
@@ -863,6 +860,14 @@ private struct ZoomableCanvasView: UIViewRepresentable {
         tapGesture.cancelsTouchesInView = false
         container.addGestureRecognizer(tapGesture)
 
+        let circlePanGesture = UIPanGestureRecognizer(
+            target: context.coordinator,
+            action: #selector(Coordinator.handleGroupCirclePan(_:))
+        )
+        circlePanGesture.cancelsTouchesInView = false
+        circlePanGesture.delegate = context.coordinator
+        container.addGestureRecognizer(circlePanGesture)
+
         context.coordinator.scrollView = scrollView
         context.coordinator.containerView = container
         scrollView.onLayout = { [weak coordinator = context.coordinator] sv in
@@ -898,7 +903,7 @@ private struct ZoomableCanvasView: UIViewRepresentable {
         }
     }
 
-    final class Coordinator: NSObject, UIScrollViewDelegate {
+    final class Coordinator: NSObject, UIScrollViewDelegate, UIGestureRecognizerDelegate {
         var parent: ZoomableCanvasView
         weak var scrollView: UIScrollView?
         weak var containerView: CanvasContainerView?
@@ -909,6 +914,12 @@ private struct ZoomableCanvasView: UIViewRepresentable {
         private var currentZoomScale: CGFloat = 1.0
         private var bubbleViews: [UUID: ThoughtBubbleView] = [:]
         private var groupCircleLayers: [UUID: CAShapeLayer] = [:]
+        private var groupDragAnchorID: UUID?
+        private var groupDragStartCenters: [UUID: CGPoint] = [:]
+        private var groupCircleBounds: [UUID: (center: CGPoint, radius: CGFloat)] = [:]
+        private var activeCircleDragGroupID: UUID?
+        private var circleDragStartLocation: CGPoint = .zero
+        private var circleDragStartCenters: [UUID: CGPoint] = [:]
         private var resetAnimation: ResetAnimation?
         private var activeEditingID: UUID?
         private var latestKeyboardFrameInScreen: CGRect?
@@ -1292,15 +1303,62 @@ private struct ZoomableCanvasView: UIViewRepresentable {
             }
         }
 
+        private func handleBubbleDragBegan(id: UUID) {
+            groupDragAnchorID = id
+            groupDragStartCenters.removeAll()
+
+            guard parent.isGroupingMode,
+                  let dragged = parent.thoughts.first(where: { $0.id == id }),
+                  let gid = dragged.groupID else { return }
+
+            let memberIDs = Set(parent.thoughts.filter { $0.groupID == gid }.map(\.id))
+            guard memberIDs.count >= 2 else { return }
+
+            for thought in parent.thoughts where memberIDs.contains(thought.id) {
+                groupDragStartCenters[thought.id] = thought.position
+            }
+        }
+
         func handleBubbleDragging(id: UUID, newCenter: CGPoint, isFinal: Bool) {
             guard let idx = parent.thoughts.firstIndex(where: { $0.id == id }) else { return }
+            let oldCenter = parent.thoughts[idx].position
             parent.thoughts[idx].position = newCenter
 
             guard parent.isGroupingMode else {
                 if isFinal {
+                    groupDragAnchorID = nil
+                    groupDragStartCenters.removeAll()
                     updateGroupOutlines(isGroupingMode: parent.isGroupingMode)
                 }
                 return
+            }
+
+            // Move co-members together when dragging a grouped bubble from its snapshot.
+            if groupDragAnchorID == id,
+               let anchorStart = groupDragStartCenters[id],
+               let gid = parent.thoughts[idx].groupID {
+                let deltaX = newCenter.x - anchorStart.x
+                let deltaY = newCenter.y - anchorStart.y
+
+                for i in parent.thoughts.indices where i != idx && parent.thoughts[i].groupID == gid {
+                    if let start = groupDragStartCenters[parent.thoughts[i].id] {
+                        let memberPos = CGPoint(x: start.x + deltaX, y: start.y + deltaY)
+                        parent.thoughts[i].position = memberPos
+                        bubbleViews[parent.thoughts[i].id]?.center = memberPos
+                    }
+                }
+            } else if let gid = parent.thoughts[idx].groupID {
+                // Fallback if a bubble just joined a group mid-drag.
+                let deltaX = newCenter.x - oldCenter.x
+                let deltaY = newCenter.y - oldCenter.y
+                for i in parent.thoughts.indices where i != idx && parent.thoughts[i].groupID == gid {
+                    let memberPos = CGPoint(
+                        x: parent.thoughts[i].position.x + deltaX,
+                        y: parent.thoughts[i].position.y + deltaY
+                    )
+                    parent.thoughts[i].position = memberPos
+                    bubbleViews[parent.thoughts[i].id]?.center = memberPos
+                }
             }
 
             // Evaluate proximity to other bubbles in grouping mode.
@@ -1312,9 +1370,17 @@ private struct ZoomableCanvasView: UIViewRepresentable {
 
             if let nearest,
                hypot(nearest.element.position.x - newCenter.x, nearest.element.position.y - newCenter.y) <= groupDistanceThreshold {
-                let targetGroupID = nearest.element.groupID ?? UUID()
-                parent.thoughts[nearest.offset].groupID = targetGroupID
-                parent.thoughts[idx].groupID = targetGroupID
+                let targetGroupID = nearest.element.groupID ?? parent.thoughts[idx].groupID ?? UUID()
+                let oldDraggedGroupID = parent.thoughts[idx].groupID
+                let oldNearestGroupID = parent.thoughts[nearest.offset].groupID
+
+                for i in parent.thoughts.indices {
+                    let gid = parent.thoughts[i].groupID
+                    if i == idx || i == nearest.offset
+                        || (gid != nil && (gid == oldDraggedGroupID || gid == oldNearestGroupID)) {
+                        parent.thoughts[i].groupID = targetGroupID
+                    }
+                }
             } else {
                 parent.thoughts[idx].groupID = nil
             }
@@ -1332,12 +1398,18 @@ private struct ZoomableCanvasView: UIViewRepresentable {
                 bubbleViews[thought.id]?.setGroupID(thought.groupID)
             }
             updateGroupOutlines(isGroupingMode: parent.isGroupingMode)
+
+            if isFinal {
+                groupDragAnchorID = nil
+                groupDragStartCenters.removeAll()
+            }
         }
 
         private func updateGroupOutlines(
             isGroupingMode: Bool,
             rasterScale: CGFloat? = nil,
-            zoomScale: CGFloat? = nil
+            zoomScale: CGFloat? = nil,
+            animate: Bool = true
         ) {
             guard let containerView else { return }
 
@@ -1346,6 +1418,8 @@ private struct ZoomableCanvasView: UIViewRepresentable {
                     layer.removeFromSuperlayer()
                 }
                 groupCircleLayers.removeAll()
+                groupCircleBounds.removeAll()
+                clearCircleDragState()
                 return
             }
 
@@ -1358,6 +1432,7 @@ private struct ZoomableCanvasView: UIViewRepresentable {
             for (gid, layer) in groupCircleLayers where !validGroupIDs.contains(gid) {
                 layer.removeFromSuperlayer()
                 groupCircleLayers.removeValue(forKey: gid)
+                groupCircleBounds.removeValue(forKey: gid)
             }
 
             let strokeColor = UIColor.label.resolvedColor(with: containerView.traitCollection).withAlphaComponent(0.32).cgColor
@@ -1365,7 +1440,8 @@ private struct ZoomableCanvasView: UIViewRepresentable {
             let lineWidth = max(1.2, 2.0 / max(0.35, min(activeZoom, 2.0)))
 
             for gid in validGroupIDs {
-                guard let members = grouped[gid], members.count >= 2 else { continue }
+                let members = (grouped[gid] ?? []).filter { bubbleViews[$0.id] != nil }
+                guard members.count >= 2 else { continue }
 
                 var minX = CGFloat.greatestFiniteMagnitude
                 var minY = CGFloat.greatestFiniteMagnitude
@@ -1399,6 +1475,7 @@ private struct ZoomableCanvasView: UIViewRepresentable {
                     width: radius * 2,
                     height: radius * 2
                 )
+                groupCircleBounds[gid] = (center: center, radius: radius)
 
                 let layer: CAShapeLayer
                 if let existing = groupCircleLayers[gid] {
@@ -1419,7 +1496,7 @@ private struct ZoomableCanvasView: UIViewRepresentable {
                 layer.lineWidth = lineWidth
                 layer.path = newPath
 
-                if let oldPath {
+                if animate, activeCircleDragGroupID == nil, groupDragAnchorID == nil, let oldPath {
                     let anim = CABasicAnimation(keyPath: "path")
                     anim.fromValue = oldPath
                     anim.toValue = newPath
@@ -1428,6 +1505,94 @@ private struct ZoomableCanvasView: UIViewRepresentable {
                     layer.add(anim, forKey: "groupCircleMorph")
                 }
             }
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldReceive touch: UITouch
+        ) -> Bool {
+            guard parent.isGroupingMode, let containerView else { return false }
+
+            let location = touch.location(in: containerView)
+            var hitView = containerView.hitTest(location, with: nil)
+            while let view = hitView {
+                if view is ThoughtBubbleView {
+                    return false
+                }
+                hitView = view.superview
+            }
+
+            return groupIDContainingCircle(at: location) != nil
+        }
+
+        private func groupIDContainingCircle(at point: CGPoint) -> UUID? {
+            // Check topmost/most recently added circles first.
+            for (gid, circle) in groupCircleBounds.reversed() {
+                let distance = hypot(point.x - circle.center.x, point.y - circle.center.y)
+                if distance <= circle.radius {
+                    return gid
+                }
+            }
+            return nil
+        }
+
+        @objc func handleGroupCirclePan(_ gesture: UIPanGestureRecognizer) {
+            guard parent.isGroupingMode, let containerView else {
+                clearCircleDragState()
+                return
+            }
+
+            let location = gesture.location(in: containerView)
+
+            switch gesture.state {
+            case .began:
+                guard let gid = groupIDContainingCircle(at: location) else { return }
+                let memberCenters = Dictionary(
+                    uniqueKeysWithValues: parent.thoughts
+                        .filter { $0.groupID == gid }
+                        .map { ($0.id, $0.position) }
+                )
+                guard memberCenters.count >= 2 else { return }
+
+                resetAnimation?.cancel()
+                resetAnimation = nil
+                userHasInteracted = true
+                needsInitialCenter = false
+
+                activeCircleDragGroupID = gid
+                circleDragStartLocation = location
+                circleDragStartCenters = memberCenters
+
+            case .changed:
+                guard let gid = activeCircleDragGroupID else { return }
+                let deltaX = location.x - circleDragStartLocation.x
+                let deltaY = location.y - circleDragStartLocation.y
+
+                for i in parent.thoughts.indices where parent.thoughts[i].groupID == gid {
+                    let id = parent.thoughts[i].id
+                    guard let startCenter = circleDragStartCenters[id] else { continue }
+                    let nextCenter = CGPoint(x: startCenter.x + deltaX, y: startCenter.y + deltaY)
+                    parent.thoughts[i].position = nextCenter
+                    bubbleViews[id]?.center = nextCenter
+                }
+
+                updateGroupOutlines(isGroupingMode: true, animate: false)
+
+            case .ended, .cancelled, .failed:
+                if activeCircleDragGroupID != nil {
+                    updateGroupOutlines(isGroupingMode: true, animate: false)
+                }
+                clearCircleDragState()
+
+            default:
+                break
+            }
+        }
+
+        private func clearCircleDragState() {
+            activeCircleDragGroupID = nil
+            circleDragStartLocation = .zero
+            circleDragStartCenters.removeAll()
         }
 
         @objc func handleCanvasTap(_ gesture: UITapGestureRecognizer) {
@@ -1500,6 +1665,9 @@ private struct ZoomableCanvasView: UIViewRepresentable {
                         guard let self, let current = self.parent.thoughts.first(where: { $0.id == id }) else { return }
                         self.parent.onDeleteThought(current)
                     }
+                    bubble.onPositionBegan = { [weak self] id in
+                        self?.handleBubbleDragBegan(id: id)
+                    }
                     bubble.onPositionDragging = { [weak self] id, newCenter in
                         self?.handleBubbleDragging(id: id, newCenter: newCenter, isFinal: false)
                     }
@@ -1537,6 +1705,7 @@ private final class ThoughtBubbleView: UIView, UIContextMenuInteractionDelegate,
     var onDelete: ((UUID) -> Void)?
     var onPositionChanged: ((UUID, CGPoint) -> Void)?
     var onPositionDragging: ((UUID, CGPoint) -> Void)?
+    var onPositionBegan: ((UUID) -> Void)?
 
     private var thoughtID: UUID?
     private var isSealed = false
@@ -1951,6 +2120,7 @@ private final class ThoughtBubbleView: UIView, UIContextMenuInteractionDelegate,
             stopTraceLink()
             dragStartCenter = center
             superview.bringSubviewToFront(self)
+            onPositionBegan?(thoughtID)
         case .changed:
             center = CGPoint(x: dragStartCenter.x + translation.x, y: dragStartCenter.y + translation.y)
             onPositionDragging?(thoughtID, center)
