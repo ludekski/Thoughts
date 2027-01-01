@@ -853,6 +853,10 @@ private final class BubbleIndicatorView: UIView {
     func showCopyConfirmation() {
         copyResetWorkItem?.cancel()
 
+        let feedbackGenerator = UINotificationFeedbackGenerator()
+        feedbackGenerator.prepare()
+        feedbackGenerator.notificationOccurred(.success)
+
         let reset = DispatchWorkItem { [weak self] in
             guard let self else { return }
             UIView.animate(
