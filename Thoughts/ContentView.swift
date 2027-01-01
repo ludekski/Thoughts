@@ -11,8 +11,8 @@ import UIKit
 
 // MARK: - Tunable Grouping Constants
 
-/// Maximum center-to-center distance (in canvas points) between bubbles to cluster into a flat group.
-private let groupDistanceThreshold: CGFloat = 240
+/// Maximum edge-to-edge gap (in canvas points) between bubbles to cluster into a flat group.
+private let groupEdgeDistanceThreshold: CGFloat = 96
 
 /// Extra radial padding (in canvas points) added outside the farthest member bubble's edge.
 private let groupCirclePadding: CGFloat = 28
@@ -184,7 +184,13 @@ struct ContentView: View {
 
         if nextActive {
             // Evaluate flat proximity clustering on entry; never auto-regroup outside grouping mode.
-            let clustered = computeFlatClusters(for: thoughts, threshold: groupDistanceThreshold)
+            let sizeByID = Dictionary(uniqueKeysWithValues: thoughts.map { ($0.id, estimatedBubbleSize(for: $0.text)) })
+            let clustered = computeFlatClusters(
+                for: thoughts,
+                threshold: groupEdgeDistanceThreshold
+            ) { id in
+                sizeByID[id] ?? CGSize(width: 120, height: 44)
+            }
             thoughts = clustered
             ThoughtStore.save(thoughts)
         }
@@ -343,7 +349,39 @@ struct ContentView: View {
 
 // MARK: - Flat Clustering Helpers
 
-private func computeFlatClusters(for thoughts: [Thought], threshold: CGFloat) -> [Thought] {
+/// Edge-to-edge (AABB gap) distance between two bubbles, 0 when their frames touch or overlap.
+private func bubbleEdgeDistance(
+    centerA: CGPoint,
+    sizeA: CGSize,
+    centerB: CGPoint,
+    sizeB: CGSize
+) -> CGFloat {
+    let gapX = max(0, abs(centerA.x - centerB.x) - (sizeA.width + sizeB.width) * 0.5)
+    let gapY = max(0, abs(centerA.y - centerB.y) - (sizeA.height + sizeB.height) * 0.5)
+    return hypot(gapX, gapY)
+}
+
+/// Approximates a bubble's rendered bounds from its text using the same layout metrics as ThoughtBubbleView.
+private func estimatedBubbleSize(for text: String) -> CGSize {
+    let font = UIFont.preferredFont(forTextStyle: .body)
+    let maxTextWidth: CGFloat = 300 - 32
+    let measured = (text as NSString).boundingRect(
+        with: CGSize(width: maxTextWidth, height: .greatestFiniteMagnitude),
+        options: [.usesLineFragmentOrigin, .usesFontLeading],
+        attributes: [.font: font],
+        context: nil
+    )
+    return CGSize(
+        width: max(64, ceil(measured.width + 32)),
+        height: max(40, ceil(measured.height + 20))
+    )
+}
+
+private func computeFlatClusters(
+    for thoughts: [Thought],
+    threshold: CGFloat,
+    sizeProvider: (UUID) -> CGSize
+) -> [Thought] {
     let count = thoughts.count
     guard count > 0 else { return thoughts }
 
@@ -361,9 +399,15 @@ private func computeFlatClusters(for thoughts: [Thought], threshold: CGFloat) ->
         while !queue.isEmpty {
             let current = queue.removeFirst()
             let pCurrent = thoughts[current].position
+            let sizeCurrent = sizeProvider(thoughts[current].id)
             for j in 0..<count where !visited[j] {
-                let dist = hypot(pCurrent.x - thoughts[j].position.x, pCurrent.y - thoughts[j].position.y)
-                if dist <= threshold {
+                let gap = bubbleEdgeDistance(
+                    centerA: pCurrent,
+                    sizeA: sizeCurrent,
+                    centerB: thoughts[j].position,
+                    sizeB: sizeProvider(thoughts[j].id)
+                )
+                if gap <= threshold {
                     visited[j] = true
                     queue.append(j)
                     component.append(j)
@@ -1433,16 +1477,35 @@ private struct ZoomableCanvasView: UIViewRepresentable {
             }
         }
 
+        private func bubbleSize(for id: UUID) -> CGSize {
+            if let bounds = bubbleViews[id]?.bounds, bounds.width > 0, bounds.height > 0 {
+                return bounds.size
+            }
+            if let text = parent.thoughts.first(where: { $0.id == id })?.text {
+                return estimatedBubbleSize(for: text)
+            }
+            return CGSize(width: 120, height: 44)
+        }
+
+        private func edgeDistance(from idA: UUID, centerA: CGPoint, to idB: UUID, centerB: CGPoint) -> CGFloat {
+            bubbleEdgeDistance(
+                centerA: centerA,
+                sizeA: bubbleSize(for: idA),
+                centerB: centerB,
+                sizeB: bubbleSize(for: idB)
+            )
+        }
+
         private func updateProximityLinkLine(forDraggedID draggedID: UUID, center: CGPoint) {
             guard !parent.isGroupingMode, let containerView else {
                 clearProximityLinkLine()
                 return
             }
 
-            let nearbyTargets = parent.thoughts.compactMap { target -> (thought: Thought, distance: CGFloat)? in
+            let nearbyTargets = parent.thoughts.compactMap { target -> (thought: Thought, gap: CGFloat)? in
                 guard target.id != draggedID else { return nil }
-                let distance = hypot(target.position.x - center.x, target.position.y - center.y)
-                return distance <= groupDistanceThreshold ? (target, distance) : nil
+                let gap = edgeDistance(from: draggedID, centerA: center, to: target.id, centerB: target.position)
+                return gap <= groupEdgeDistanceThreshold ? (target, gap) : nil
             }
 
             guard !nearbyTargets.isEmpty else {
@@ -1470,11 +1533,11 @@ private struct ZoomableCanvasView: UIViewRepresentable {
             let path = UIBezierPath()
             var strongestProximity: CGFloat = 0
 
-            for (target, distance) in nearbyTargets {
+            for (target, gap) in nearbyTargets {
                 path.move(to: center)
                 path.addLine(to: target.position)
 
-                let proximityStrength = 1.0 - (distance / max(1, groupDistanceThreshold))
+                let proximityStrength = 1.0 - (gap / max(1, groupEdgeDistanceThreshold))
                 strongestProximity = max(strongestProximity, proximityStrength)
             }
 
@@ -1559,13 +1622,13 @@ private struct ZoomableCanvasView: UIViewRepresentable {
 
             // Evaluate proximity to other bubbles in grouping mode.
             let candidates = parent.thoughts.enumerated().filter { $0.offset != idx }
-            let nearest = candidates.min { a, b in
-                hypot(a.element.position.x - newCenter.x, a.element.position.y - newCenter.y) <
-                hypot(b.element.position.x - newCenter.x, b.element.position.y - newCenter.y)
+            let nearestWithGap = candidates.min { a, b in
+                edgeDistance(from: id, centerA: newCenter, to: a.element.id, centerB: a.element.position) <
+                edgeDistance(from: id, centerA: newCenter, to: b.element.id, centerB: b.element.position)
             }
 
-            if let nearest,
-               hypot(nearest.element.position.x - newCenter.x, nearest.element.position.y - newCenter.y) <= groupDistanceThreshold {
+            if let nearest = nearestWithGap,
+               edgeDistance(from: id, centerA: newCenter, to: nearest.element.id, centerB: nearest.element.position) <= groupEdgeDistanceThreshold {
                 let targetGroupID = nearest.element.groupID ?? parent.thoughts[idx].groupID ?? UUID()
                 let oldDraggedGroupID = parent.thoughts[idx].groupID
                 let oldNearestGroupID = parent.thoughts[nearest.offset].groupID
