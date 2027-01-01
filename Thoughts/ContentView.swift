@@ -47,6 +47,7 @@ struct ContentView: View {
     @State private var viewport = CanvasViewport()
     @State private var keyboardHeight: CGFloat = 0
     @State private var centerRequestID = 0
+    @State private var copyFeedbackToken = 0
     @State private var saveTask: Task<Void, Never>?
     @State private var indicatorController = BubbleIndicatorController()
     @FocusState private var draftFieldFocused: Bool
@@ -95,6 +96,9 @@ struct ContentView: View {
                     },
                     onDuplicateThought: { thought in
                         duplicateThought(thought)
+                    },
+                    onCopyThought: { _ in
+                        copyFeedbackToken += 1
                     }
                 )
                 .ignoresSafeArea()
@@ -150,6 +154,7 @@ struct ContentView: View {
         BubbleIndicatorRepresentable(
             controller: indicatorController,
             zoomScale: viewport.zoomScale,
+            copyFeedbackToken: copyFeedbackToken,
             onTap: {
                 centerRequestID += 1
             }
@@ -558,12 +563,14 @@ private final class GroupingModeButtonView: UIView {
 private struct BubbleIndicatorRepresentable: UIViewRepresentable {
     let controller: BubbleIndicatorController
     let zoomScale: CGFloat
+    let copyFeedbackToken: Int
     let onTap: () -> Void
 
     func makeUIView(context: Context) -> BubbleIndicatorView {
         let view = BubbleIndicatorView()
         view.onTap = onTap
         controller.view = view
+        context.coordinator.lastCopyToken = copyFeedbackToken
         return view
     }
 
@@ -571,6 +578,19 @@ private struct BubbleIndicatorRepresentable: UIViewRepresentable {
         controller.view = uiView
         uiView.onTap = onTap
         uiView.setZoomScale(zoomScale)
+
+        if context.coordinator.lastCopyToken != copyFeedbackToken {
+            context.coordinator.lastCopyToken = copyFeedbackToken
+            uiView.showCopyConfirmation()
+        }
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
+    final class Coordinator {
+        var lastCopyToken = 0
     }
 }
 
@@ -586,6 +606,20 @@ private final class BubbleIndicatorView: UIView {
     private var currentZoomScale: CGFloat = 1.0
     private var normalizedOffset: CGPoint = .zero
     private var smoothedAngle: CGFloat = -CGFloat.pi * 0.75
+    private var copyResetWorkItem: DispatchWorkItem?
+    private var currentSphereDiameter: CGFloat = 36
+    private var lastCheckmarkDiameter: CGFloat = -1
+    private var checkmarkBaseTransform: CGAffineTransform = .identity
+
+    private let checkmarkView: UIImageView = {
+        let config = UIImage.SymbolConfiguration(pointSize: 28, weight: .medium)
+        let imageView = UIImageView(image: UIImage(systemName: "checkmark.circle", withConfiguration: config))
+        imageView.tintColor = .label
+        imageView.contentMode = .scaleAspectFit
+        imageView.alpha = 0
+        imageView.transform = CGAffineTransform(scaleX: 0.86, y: 0.86)
+        return imageView
+    }()
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -593,6 +627,7 @@ private final class BubbleIndicatorView: UIView {
         isOpaque = false
 
         setupLayers()
+        addSubview(checkmarkView)
         applyColors()
 
         let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap))
@@ -681,6 +716,7 @@ private final class BubbleIndicatorView: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
+        checkmarkView.center = CGPoint(x: bounds.midX, y: bounds.midY)
         updateAppearance()
     }
 
@@ -703,6 +739,9 @@ private final class BubbleIndicatorView: UIView {
         let zoomFactor = min(max(sqrt(currentZoomScale), 0.5), 1.5)
         let diameter = baseDiameter * zoomFactor
         let radius = diameter * 0.5
+        currentSphereDiameter = diameter
+        updateCheckmarkSize(for: diameter)
+        checkmarkView.center = sphereLayer.position
 
         let sphereRect = CGRect(
             x: (bounds.width - diameter) * 0.5,
@@ -716,6 +755,9 @@ private final class BubbleIndicatorView: UIView {
 
         sphereLayer.frame = sphereRect
         sphereLayer.cornerRadius = radius
+        if copyResetWorkItem == nil {
+            sphereLayer.opacity = 1
+        }
         sphereLayer.shadowPath = UIBezierPath(ovalIn: CGRect(origin: .zero, size: sphereRect.size)).cgPath
 
         var perspective = CATransform3DIdentity
@@ -777,6 +819,68 @@ private final class BubbleIndicatorView: UIView {
         sphereLayer.shadowOffset = CGSize(width: -normalizedOffset.x * 2.8, height: 2.0 - normalizedOffset.y * 2.0)
 
         CATransaction.commit()
+    }
+
+    private func updateCheckmarkSize(for diameter: CGFloat) {
+        let quantized = (diameter * 2).rounded() / 2
+        if abs(quantized - lastCheckmarkDiameter) >= 0.5 {
+            lastCheckmarkDiameter = quantized
+            // Render large and scale down via transform so the glyph stays crisp at every zoom.
+            let config = UIImage.SymbolConfiguration(pointSize: 64, weight: .regular)
+            checkmarkView.image = UIImage(systemName: "checkmark.circle", withConfiguration: config)
+            checkmarkView.sizeToFit()
+        }
+
+        let screenScale = window?.windowScene?.screen.scale ?? traitCollection.displayScale
+        checkmarkView.layer.contentsScale = max(1.0, screenScale)
+
+        // `checkmark.circle` glyph bounds sit slightly inside the image's alignment rect;
+        // match the outer ring to `diameter` (minus half of `outlineLayer.lineWidth` if hugging inside).
+        let symbolSize = max(1, checkmarkView.intrinsicContentSize.width)
+        let targetDiameter = max(18, diameter - outlineLayer.lineWidth * 0.5)
+        let scale = (targetDiameter / symbolSize) * 1.18 // ~1.18 compensates for SF Symbol inner padding
+
+        checkmarkBaseTransform = CGAffineTransform(scaleX: scale, y: scale)
+        checkmarkView.center = sphereLayer.position
+
+        if copyResetWorkItem == nil {
+            checkmarkView.transform = checkmarkView.alpha < 0.05
+                ? checkmarkBaseTransform.scaledBy(x: 0.85, y: 0.85)
+                : checkmarkBaseTransform
+        }
+    }
+
+    func showCopyConfirmation() {
+        copyResetWorkItem?.cancel()
+
+        let reset = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            UIView.animate(
+                withDuration: 0.34,
+                delay: 0,
+                options: [.curveEaseInOut, .beginFromCurrentState]
+            ) {
+                self.checkmarkView.alpha = 0
+                self.checkmarkView.transform = self.checkmarkBaseTransform.scaledBy(x: 0.85, y: 0.85)
+                self.sphereLayer.opacity = 1
+            } completion: { _ in
+                self.copyResetWorkItem = nil
+                self.updateAppearance()
+            }
+        }
+        copyResetWorkItem = reset
+
+        UIView.animate(
+            withDuration: 0.22,
+            delay: 0,
+            options: [.curveEaseOut, .beginFromCurrentState]
+        ) {
+            self.sphereLayer.opacity = 0
+            self.checkmarkView.alpha = 1
+            self.checkmarkView.transform = self.checkmarkBaseTransform
+        }
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.95, execute: reset)
     }
 
     @objc private func handleTap() {
@@ -850,6 +954,7 @@ private struct ZoomableCanvasView: UIViewRepresentable {
     let onToggleSeal: (Thought) -> Void
     let onDeleteThought: (Thought) -> Void
     let onDuplicateThought: (Thought) -> Void
+    let onCopyThought: (Thought) -> Void
 
     func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
@@ -1687,6 +1792,10 @@ private struct ZoomableCanvasView: UIViewRepresentable {
                         guard let self, let current = self.parent.thoughts.first(where: { $0.id == id }) else { return }
                         self.parent.onDuplicateThought(current)
                     }
+                    bubble.onCopy = { [weak self] id in
+                        guard let self, let current = self.parent.thoughts.first(where: { $0.id == id }) else { return }
+                        self.parent.onCopyThought(current)
+                    }
                     bubble.onPositionBegan = { [weak self] id in
                         self?.handleBubbleDragBegan(id: id)
                     }
@@ -1726,6 +1835,7 @@ private final class ThoughtBubbleView: UIView, UIContextMenuInteractionDelegate,
     var onToggleSeal: ((UUID) -> Void)?
     var onDelete: ((UUID) -> Void)?
     var onDuplicate: ((UUID) -> Void)?
+    var onCopy: ((UUID) -> Void)?
     var onPositionChanged: ((UUID, CGPoint) -> Void)?
     var onPositionDragging: ((UUID, CGPoint) -> Void)?
     var onPositionBegan: ((UUID) -> Void)?
@@ -2171,6 +2281,7 @@ private final class ThoughtBubbleView: UIView, UIContextMenuInteractionDelegate,
             ) { [weak self] _ in
                 guard let self else { return }
                 UIPasteboard.general.string = textToCopy
+                self.onCopy?(thoughtID)
                 self.didCommitActionInMenu = true
                 if !self.isSealed {
                     self.setStrokeEndImmediate(0.0)
