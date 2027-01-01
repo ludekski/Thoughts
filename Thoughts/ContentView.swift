@@ -9,6 +9,17 @@
 import SwiftUI
 import UIKit
 
+// MARK: - Tunable Grouping Constants
+
+/// Maximum center-to-center distance (in canvas points) between bubbles to cluster into a flat group.
+private let groupDistanceThreshold: CGFloat = 240
+
+/// Extra radial padding (in canvas points) added outside the farthest member bubble's edge.
+private let groupCirclePadding: CGFloat = 28
+
+/// Hold duration required on the bottom-left button to toggle grouping mode.
+private let groupButtonLongPressDuration: TimeInterval = 0.45
+
 private struct CanvasViewport: Equatable {
     var contentOffset: CGPoint = .zero
     var zoomScale: CGFloat = 1.0
@@ -22,12 +33,14 @@ private final class BubbleIndicatorController {
 /// - Pinch to zoom, drag to pan across a centered world container.
 /// - Tap empty canvas to open the inline composer at that canvas point.
 /// - Drag a bubble to reposition it; long-press for Seal/Unseal and Delete.
+/// - Tap the bottom-left button to enter/exit grouping mode.
 struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
 
     @State private var thoughts: [Thought] = []
     @State private var hasLoaded = false
     @State private var isEditing = false
+    @State private var isGroupingMode = false
     @State private var draft = ""
     @State private var pendingPosition = CGPoint(x: 2000, y: 2000)
     @State private var editingThoughtID: UUID?
@@ -49,6 +62,7 @@ struct ContentView: View {
                 ZoomableCanvasView(
                     thoughts: $thoughts,
                     editingThoughtID: $editingThoughtID,
+                    isGroupingMode: isGroupingMode,
                     canvasSize: canvasSize,
                     centerRequestID: centerRequestID,
                     indicatorController: indicatorController,
@@ -99,6 +113,10 @@ struct ContentView: View {
                 topHUD
                     .frame(maxWidth: .infinity, alignment: .trailing)
                     .zIndex(3)
+
+                bottomLeftHUD
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+                    .zIndex(3)
             }
             .animation(.easeOut(duration: 0.15), value: isEditing)
         }
@@ -137,6 +155,33 @@ struct ContentView: View {
         .accessibilityLabel("Zoom \(Int(round(viewport.zoomScale * 100))) percent. Tap to center canvas.")
         .padding(.horizontal, 12)
         .padding(.top, 4)
+    }
+
+    private var bottomLeftHUD: some View {
+        GroupingButtonRepresentable(
+            isActive: isGroupingMode,
+            onToggleGrouping: {
+                toggleGroupingMode()
+            }
+        )
+        .frame(width: 44, height: 44)
+        .accessibilityLabel(isGroupingMode ? "Grouping mode active. Long press to exit." : "Grouping mode. Long press to activate.")
+        .padding(.leading, 16)
+        .padding(.bottom, 16)
+    }
+
+    private func toggleGroupingMode() {
+        let nextActive = !isGroupingMode
+        isGroupingMode = nextActive
+
+        if nextActive {
+            // Evaluate flat proximity clustering on entry; never auto-regroup outside grouping mode.
+            let clustered = computeFlatClusters(for: thoughts, threshold: groupDistanceThreshold)
+            if clustered != thoughts {
+                thoughts = clustered
+                ThoughtStore.save(thoughts)
+            }
+        }
     }
 
     /// Inline composer anchored near the tapped canvas location.
@@ -273,6 +318,224 @@ struct ContentView: View {
             x: min(max(point.x, inset), canvasSize.width - inset),
             y: min(max(point.y, inset), canvasSize.height - inset)
         )
+    }
+}
+
+// MARK: - Flat Clustering Helpers
+
+private func computeFlatClusters(for thoughts: [Thought], threshold: CGFloat) -> [Thought] {
+    let count = thoughts.count
+    guard count > 0 else { return thoughts }
+
+    var visited = Array(repeating: false, count: count)
+    var updated = thoughts
+
+    for i in 0..<count where !visited[i] {
+        var queue = [i]
+        visited[i] = true
+        var component = [i]
+
+        while !queue.isEmpty {
+            let current = queue.removeFirst()
+            let pCurrent = thoughts[current].position
+            for j in 0..<count where !visited[j] {
+                let dist = hypot(pCurrent.x - thoughts[j].position.x, pCurrent.y - thoughts[j].position.y)
+                if dist <= threshold {
+                    visited[j] = true
+                    queue.append(j)
+                    component.append(j)
+                }
+            }
+        }
+
+        if component.count >= 2 {
+            // Preserve an existing shared groupID if all members already share one, else mint a new UUID.
+            let existingIDs = Set(component.compactMap { thoughts[$0].groupID })
+            let groupID = (existingIDs.count == 1 ? existingIDs.first : nil) ?? UUID()
+            for idx in component {
+                updated[idx].groupID = groupID
+            }
+        } else {
+            updated[component[0]].groupID = nil
+        }
+    }
+
+    return updated
+}
+
+// MARK: - Grouping Mode Button (Bottom-Left)
+
+private struct GroupingButtonRepresentable: UIViewRepresentable {
+    let isActive: Bool
+    let onToggleGrouping: () -> Void
+
+    func makeUIView(context: Context) -> GroupingModeButtonView {
+        let view = GroupingModeButtonView()
+        view.onToggleGrouping = onToggleGrouping
+        return view
+    }
+
+    func updateUIView(_ uiView: GroupingModeButtonView, context: Context) {
+        uiView.onToggleGrouping = onToggleGrouping
+        uiView.setGroupingActive(isActive)
+    }
+}
+
+private final class GroupingModeButtonView: UIView {
+    var onToggleGrouping: (() -> Void)?
+
+    private let sphereDiameter: CGFloat = 38
+    private let sphereLayer = CALayer()
+    private let glassGradientLayer = CAGradientLayer()
+    private let outlineLayer = CAShapeLayer()
+    private let highlightLayer = CAShapeLayer()
+
+    private var isGroupingActive = false
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        isOpaque = false
+        isUserInteractionEnabled = true
+
+        setupLayers()
+        applyColors()
+
+        let tapRecognizer = UITapGestureRecognizer(target: self, action: #selector(handleTap))
+        tapRecognizer.cancelsTouchesInView = false
+        addGestureRecognizer(tapRecognizer)
+
+        if #available(iOS 17.0, *) {
+            registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: Self, _) in
+                self.applyColors()
+            }
+        }
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    @available(iOS, introduced: 13.0, deprecated: 17.0, message: "Use registerForTraitChanges on iOS 17+")
+    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        if traitCollection.hasDifferentColorAppearance(comparedTo: previousTraitCollection) {
+            applyColors()
+        }
+    }
+
+    override var intrinsicContentSize: CGSize {
+        CGSize(width: 48, height: 48)
+    }
+
+    private func setupLayers() {
+        sphereLayer.masksToBounds = false
+        layer.addSublayer(sphereLayer)
+
+        glassGradientLayer.type = .radial
+        glassGradientLayer.startPoint = CGPoint(x: 0.45, y: 0.35)
+        glassGradientLayer.endPoint = CGPoint(x: 1.0, y: 1.0)
+        glassGradientLayer.cornerCurve = .continuous
+        sphereLayer.addSublayer(glassGradientLayer)
+
+        outlineLayer.fillColor = UIColor.clear.cgColor
+        outlineLayer.lineCap = .round
+        sphereLayer.addSublayer(outlineLayer)
+
+        highlightLayer.fillColor = UIColor.clear.cgColor
+        highlightLayer.lineCap = .round
+        highlightLayer.lineJoin = .round
+        sphereLayer.addSublayer(highlightLayer)
+    }
+
+    private func applyColors() {
+        let labelColor = UIColor.label.resolvedColor(with: traitCollection)
+        let bgColor = UIColor.systemBackground.resolvedColor(with: traitCollection)
+        let secondaryBg = UIColor.secondarySystemBackground.resolvedColor(with: traitCollection)
+
+        let outlineAlpha: CGFloat = isGroupingActive ? 0.96 : 0.24
+        outlineLayer.strokeColor = labelColor.withAlphaComponent(outlineAlpha).cgColor
+        outlineLayer.lineWidth = isGroupingActive ? 2.6 : 1.6
+
+        highlightLayer.strokeColor = labelColor.withAlphaComponent(isGroupingActive ? 0.95 : 0.45).cgColor
+        highlightLayer.fillColor = highlightLayer.strokeColor
+
+        glassGradientLayer.colors = [
+            bgColor.withAlphaComponent(0.55).cgColor,
+            secondaryBg.withAlphaComponent(0.28).cgColor,
+            labelColor.withAlphaComponent(0.10).cgColor
+        ]
+        glassGradientLayer.locations = [0.0, 0.55, 1.0]
+
+        sphereLayer.shadowColor = labelColor.cgColor
+        sphereLayer.shadowOpacity = isGroupingActive ? 0.22 : 0.12
+        sphereLayer.shadowRadius = isGroupingActive ? 6 : 5
+    }
+
+    func setGroupingActive(_ active: Bool) {
+        guard isGroupingActive != active else { return }
+        isGroupingActive = active
+        applyColors()
+        updateAppearance()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        updateAppearance()
+    }
+
+    private func updateAppearance() {
+        guard bounds.width > 0, bounds.height > 0 else { return }
+
+        let radius = sphereDiameter * 0.5
+        let sphereRect = CGRect(
+            x: (bounds.width - sphereDiameter) * 0.5,
+            y: (bounds.height - sphereDiameter) * 0.5,
+            width: sphereDiameter,
+            height: sphereDiameter
+        )
+        let localBounds = CGRect(origin: .zero, size: sphereRect.size)
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+
+        sphereLayer.frame = sphereRect
+        sphereLayer.cornerRadius = radius
+        sphereLayer.shadowPath = UIBezierPath(ovalIn: localBounds).cgPath
+        sphereLayer.shadowOffset = CGSize(width: 0, height: 2.0)
+
+        glassGradientLayer.frame = localBounds
+        glassGradientLayer.cornerRadius = radius
+
+        let inset = outlineLayer.lineWidth * 0.5
+        outlineLayer.frame = localBounds
+        outlineLayer.path = UIBezierPath(ovalIn: localBounds.insetBy(dx: inset, dy: inset)).cgPath
+
+        let dotRadius = max(2.2, radius * 0.13)
+        let leftCenter = CGPoint(x: radius - radius * 0.22, y: radius - radius * 0.14)
+        let rightCenter = CGPoint(x: radius + radius * 0.22, y: radius + radius * 0.10)
+        let dotsPath = UIBezierPath()
+        dotsPath.move(to: CGPoint(x: leftCenter.x + dotRadius, y: leftCenter.y))
+        dotsPath.addArc(withCenter: leftCenter, radius: dotRadius, startAngle: 0, endAngle: .pi * 2, clockwise: true)
+        dotsPath.move(to: CGPoint(x: rightCenter.x + dotRadius * 0.85, y: rightCenter.y))
+        dotsPath.addArc(withCenter: rightCenter, radius: dotRadius * 0.85, startAngle: 0, endAngle: .pi * 2, clockwise: true)
+        highlightLayer.frame = localBounds
+        highlightLayer.path = dotsPath.cgPath
+
+        CATransaction.commit()
+    }
+
+    @objc private func handleTap() {
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        UIView.animate(withDuration: 0.1, animations: {
+            self.sphereLayer.transform = CATransform3DMakeScale(0.92, 0.92, 1.0)
+        }, completion: { _ in
+            UIView.animate(withDuration: 0.14) {
+                self.sphereLayer.transform = CATransform3DIdentity
+            }
+        })
+        onToggleGrouping?()
     }
 }
 
@@ -563,6 +826,7 @@ private final class ResetAnimation {
 private struct ZoomableCanvasView: UIViewRepresentable {
     @Binding var thoughts: [Thought]
     @Binding var editingThoughtID: UUID?
+    let isGroupingMode: Bool
     let canvasSize: CGSize
     let centerRequestID: Int
     let indicatorController: BubbleIndicatorController
@@ -604,14 +868,14 @@ private struct ZoomableCanvasView: UIViewRepresentable {
         scrollView.onLayout = { [weak coordinator = context.coordinator] sv in
             coordinator?.handleScrollViewLayout(sv)
         }
-        context.coordinator.syncThoughts(thoughts)
+        context.coordinator.syncThoughts(thoughts, isGroupingMode: isGroupingMode)
 
         return scrollView
     }
 
     func updateUIView(_ scrollView: UIScrollView, context: Context) {
         context.coordinator.parent = self
-        context.coordinator.syncThoughts(thoughts)
+        context.coordinator.syncThoughts(thoughts, isGroupingMode: isGroupingMode)
 
         if context.coordinator.lastCenterRequestID != centerRequestID {
             context.coordinator.lastCenterRequestID = centerRequestID
@@ -644,6 +908,7 @@ private struct ZoomableCanvasView: UIViewRepresentable {
         private var userHasInteracted = false
         private var currentZoomScale: CGFloat = 1.0
         private var bubbleViews: [UUID: ThoughtBubbleView] = [:]
+        private var groupCircleLayers: [UUID: CAShapeLayer] = [:]
         private var resetAnimation: ResetAnimation?
         private var activeEditingID: UUID?
         private var latestKeyboardFrameInScreen: CGRect?
@@ -711,6 +976,11 @@ private struct ZoomableCanvasView: UIViewRepresentable {
                 for bubble in self.bubbleViews.values {
                     bubble.updateContentScale(settledRasterScale, zoomScale: settledScale)
                 }
+                self.updateGroupOutlines(
+                    isGroupingMode: self.parent.isGroupingMode,
+                    rasterScale: settledRasterScale,
+                    zoomScale: settledScale
+                )
             }
             updateIndicator(scrollView)
             emitViewport(scrollView)
@@ -748,6 +1018,7 @@ private struct ZoomableCanvasView: UIViewRepresentable {
 
             updateIndicator(scrollView)
             emitViewport(scrollView)
+            updateGroupOutlines(isGroupingMode: parent.isGroupingMode)
         }
 
         private func centeredOffset(for scrollView: UIScrollView) -> CGPoint {
@@ -895,6 +1166,11 @@ private struct ZoomableCanvasView: UIViewRepresentable {
                 for bubble in self.bubbleViews.values {
                     bubble.updateContentScale(rasterScale, zoomScale: 1.0)
                 }
+                self.updateGroupOutlines(
+                    isGroupingMode: self.parent.isGroupingMode,
+                    rasterScale: rasterScale,
+                    zoomScale: 1.0
+                )
                 self.updateIndicator(scrollView)
                 self.emitViewport(scrollView)
             }
@@ -1016,6 +1292,144 @@ private struct ZoomableCanvasView: UIViewRepresentable {
             }
         }
 
+        func handleBubbleDragging(id: UUID, newCenter: CGPoint, isFinal: Bool) {
+            guard let idx = parent.thoughts.firstIndex(where: { $0.id == id }) else { return }
+            parent.thoughts[idx].position = newCenter
+
+            guard parent.isGroupingMode else {
+                if isFinal {
+                    updateGroupOutlines(isGroupingMode: parent.isGroupingMode)
+                }
+                return
+            }
+
+            // Evaluate proximity to other bubbles in grouping mode.
+            let candidates = parent.thoughts.enumerated().filter { $0.offset != idx }
+            let nearest = candidates.min { a, b in
+                hypot(a.element.position.x - newCenter.x, a.element.position.y - newCenter.y) <
+                hypot(b.element.position.x - newCenter.x, b.element.position.y - newCenter.y)
+            }
+
+            if let nearest,
+               hypot(nearest.element.position.x - newCenter.x, nearest.element.position.y - newCenter.y) <= groupDistanceThreshold {
+                let targetGroupID = nearest.element.groupID ?? UUID()
+                parent.thoughts[nearest.offset].groupID = targetGroupID
+                parent.thoughts[idx].groupID = targetGroupID
+            } else {
+                parent.thoughts[idx].groupID = nil
+            }
+
+            // Dissolve any group with fewer than 2 members.
+            let counts = Dictionary(grouping: parent.thoughts.compactMap(\.groupID), by: { $0 }).mapValues(\.count)
+            for i in parent.thoughts.indices {
+                if let gid = parent.thoughts[i].groupID, (counts[gid] ?? 0) < 2 {
+                    parent.thoughts[i].groupID = nil
+                }
+            }
+
+            // Sync bubble groupIDs and redraw circular outlines smoothly.
+            for thought in parent.thoughts {
+                bubbleViews[thought.id]?.setGroupID(thought.groupID)
+            }
+            updateGroupOutlines(isGroupingMode: parent.isGroupingMode)
+        }
+
+        private func updateGroupOutlines(
+            isGroupingMode: Bool,
+            rasterScale: CGFloat? = nil,
+            zoomScale: CGFloat? = nil
+        ) {
+            guard let containerView else { return }
+
+            guard isGroupingMode else {
+                for (_, layer) in groupCircleLayers {
+                    layer.removeFromSuperlayer()
+                }
+                groupCircleLayers.removeAll()
+                return
+            }
+
+            let activeZoom = zoomScale ?? (scrollView?.zoomScale ?? currentZoomScale)
+            let activeRaster = rasterScale ?? (activeZoom * (scrollView.map(effectiveScreenScale(for:)) ?? 1.0))
+
+            let grouped = Dictionary(grouping: parent.thoughts.filter { $0.groupID != nil }, by: { $0.groupID! })
+            let validGroupIDs = Set(grouped.filter { $0.value.count >= 2 }.keys)
+
+            for (gid, layer) in groupCircleLayers where !validGroupIDs.contains(gid) {
+                layer.removeFromSuperlayer()
+                groupCircleLayers.removeValue(forKey: gid)
+            }
+
+            let strokeColor = UIColor.label.resolvedColor(with: containerView.traitCollection).withAlphaComponent(0.32).cgColor
+            let fillColor = UIColor.secondarySystemBackground.resolvedColor(with: containerView.traitCollection).withAlphaComponent(0.22).cgColor
+            let lineWidth = max(1.2, 2.0 / max(0.35, min(activeZoom, 2.0)))
+
+            for gid in validGroupIDs {
+                guard let members = grouped[gid], members.count >= 2 else { continue }
+
+                var minX = CGFloat.greatestFiniteMagnitude
+                var minY = CGFloat.greatestFiniteMagnitude
+                var maxX = -CGFloat.greatestFiniteMagnitude
+                var maxY = -CGFloat.greatestFiniteMagnitude
+
+                for member in members {
+                    let bubble = bubbleViews[member.id]
+                    let halfW = (bubble?.bounds.width ?? 120) * 0.5
+                    let halfH = (bubble?.bounds.height ?? 50) * 0.5
+                    minX = min(minX, member.position.x - halfW)
+                    minY = min(minY, member.position.y - halfH)
+                    maxX = max(maxX, member.position.x + halfW)
+                    maxY = max(maxY, member.position.y + halfH)
+                }
+
+                let center = CGPoint(x: (minX + maxX) * 0.5, y: (minY + maxY) * 0.5)
+                var maxDist: CGFloat = 0
+                for member in members {
+                    let bubble = bubbleViews[member.id]
+                    let halfW = (bubble?.bounds.width ?? 120) * 0.5
+                    let halfH = (bubble?.bounds.height ?? 50) * 0.5
+                    let cornerDist = hypot(abs(member.position.x - center.x) + halfW, abs(member.position.y - center.y) + halfH)
+                    maxDist = max(maxDist, cornerDist)
+                }
+
+                let radius = maxDist + groupCirclePadding
+                let circleRect = CGRect(
+                    x: center.x - radius,
+                    y: center.y - radius,
+                    width: radius * 2,
+                    height: radius * 2
+                )
+
+                let layer: CAShapeLayer
+                if let existing = groupCircleLayers[gid] {
+                    layer = existing
+                } else {
+                    layer = CAShapeLayer()
+                    layer.lineJoin = .round
+                    containerView.layer.insertSublayer(layer, at: 0)
+                    groupCircleLayers[gid] = layer
+                }
+
+                let newPath = UIBezierPath(ovalIn: circleRect).cgPath
+                let oldPath = layer.path
+
+                layer.contentsScale = max(1.0, activeRaster)
+                layer.strokeColor = strokeColor
+                layer.fillColor = fillColor
+                layer.lineWidth = lineWidth
+                layer.path = newPath
+
+                if let oldPath {
+                    let anim = CABasicAnimation(keyPath: "path")
+                    anim.fromValue = oldPath
+                    anim.toValue = newPath
+                    anim.duration = 0.16
+                    anim.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                    layer.add(anim, forKey: "groupCircleMorph")
+                }
+            }
+        }
+
         @objc func handleCanvasTap(_ gesture: UITapGestureRecognizer) {
             guard let containerView else { return }
             let location = gesture.location(in: containerView)
@@ -1027,7 +1441,7 @@ private struct ZoomableCanvasView: UIViewRepresentable {
             parent.onCanvasTap(location)
         }
 
-        func syncThoughts(_ thoughts: [Thought]) {
+        func syncThoughts(_ thoughts: [Thought], isGroupingMode: Bool) {
             guard let containerView else { return }
             let activeIDs = Set(thoughts.map(\.id))
 
@@ -1086,9 +1500,11 @@ private struct ZoomableCanvasView: UIViewRepresentable {
                         guard let self, let current = self.parent.thoughts.first(where: { $0.id == id }) else { return }
                         self.parent.onDeleteThought(current)
                     }
-                    bubble.onPositionChanged = { [weak self] id, newPosition in
-                        guard let self, let idx = self.parent.thoughts.firstIndex(where: { $0.id == id }) else { return }
-                        self.parent.thoughts[idx].position = newPosition
+                    bubble.onPositionDragging = { [weak self] id, newCenter in
+                        self?.handleBubbleDragging(id: id, newCenter: newCenter, isFinal: false)
+                    }
+                    bubble.onPositionChanged = { [weak self] id, newCenter in
+                        self?.handleBubbleDragging(id: id, newCenter: newCenter, isFinal: true)
                     }
                     containerView.addSubview(bubble)
                     bubbleViews[thought.id] = bubble
@@ -1097,6 +1513,12 @@ private struct ZoomableCanvasView: UIViewRepresentable {
                 bubble.configure(with: thought)
                 bubble.updateContentScale(rasterScale, zoomScale: activeZoomScale)
             }
+
+            updateGroupOutlines(
+                isGroupingMode: isGroupingMode,
+                rasterScale: rasterScale,
+                zoomScale: activeZoomScale
+            )
         }
     }
 }
@@ -1114,9 +1536,11 @@ private final class ThoughtBubbleView: UIView, UIContextMenuInteractionDelegate,
     var onToggleSeal: ((UUID) -> Void)?
     var onDelete: ((UUID) -> Void)?
     var onPositionChanged: ((UUID, CGPoint) -> Void)?
+    var onPositionDragging: ((UUID, CGPoint) -> Void)?
 
     private var thoughtID: UUID?
     private var isSealed = false
+    private var groupID: UUID?
     private var isEditingInPlace = false
     private var didCommitActionInMenu = false
     private var isMenuPresented = false
@@ -1222,8 +1646,13 @@ private final class ThoughtBubbleView: UIView, UIContextMenuInteractionDelegate,
         sealBorderLayer.strokeColor = labelColor.cgColor
     }
 
+    func setGroupID(_ id: UUID?) {
+        groupID = id
+    }
+
     func configure(with thought: Thought) {
         thoughtID = thought.id
+        groupID = thought.groupID
         let previousSealed = isSealed
         isSealed = thought.isSealed
         if isSealed && isEditingInPlace {
@@ -1524,6 +1953,7 @@ private final class ThoughtBubbleView: UIView, UIContextMenuInteractionDelegate,
             superview.bringSubviewToFront(self)
         case .changed:
             center = CGPoint(x: dragStartCenter.x + translation.x, y: dragStartCenter.y + translation.y)
+            onPositionDragging?(thoughtID, center)
         case .ended, .cancelled:
             onPositionChanged?(thoughtID, center)
             if !isMenuPresented {
