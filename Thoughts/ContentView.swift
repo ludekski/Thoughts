@@ -92,6 +92,9 @@ struct ContentView: View {
                     },
                     onDeleteThought: { thought in
                         deleteThought(thought)
+                    },
+                    onDuplicateThought: { thought in
+                        duplicateThought(thought)
                     }
                 )
                 .ignoresSafeArea()
@@ -308,6 +311,20 @@ struct ContentView: View {
             draftFieldFocused = false
         }
         thoughts.removeAll { $0.id == thought.id }
+    }
+
+    private func duplicateThought(_ thought: Thought) {
+        let offset: CGFloat = 36
+        let copyPosition = clampedCanvasPoint(
+            CGPoint(x: thought.position.x + offset, y: thought.position.y + offset)
+        )
+        let copy = Thought(
+            text: thought.text,
+            position: copyPosition,
+            isSealed: false,
+            groupID: nil
+        )
+        thoughts.append(copy)
     }
 
     private func clampedCanvasPoint(_ point: CGPoint) -> CGPoint {
@@ -832,6 +849,7 @@ private struct ZoomableCanvasView: UIViewRepresentable {
     let onCommitThoughtEdit: (UUID, String) -> Void
     let onToggleSeal: (Thought) -> Void
     let onDeleteThought: (Thought) -> Void
+    let onDuplicateThought: (Thought) -> Void
 
     func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
@@ -1665,6 +1683,10 @@ private struct ZoomableCanvasView: UIViewRepresentable {
                         guard let self, let current = self.parent.thoughts.first(where: { $0.id == id }) else { return }
                         self.parent.onDeleteThought(current)
                     }
+                    bubble.onDuplicate = { [weak self] id in
+                        guard let self, let current = self.parent.thoughts.first(where: { $0.id == id }) else { return }
+                        self.parent.onDuplicateThought(current)
+                    }
                     bubble.onPositionBegan = { [weak self] id in
                         self?.handleBubbleDragBegan(id: id)
                     }
@@ -1703,6 +1725,7 @@ private final class ThoughtBubbleView: UIView, UIContextMenuInteractionDelegate,
     var onTap: ((UUID) -> Void)?
     var onToggleSeal: ((UUID) -> Void)?
     var onDelete: ((UUID) -> Void)?
+    var onDuplicate: ((UUID) -> Void)?
     var onPositionChanged: ((UUID, CGPoint) -> Void)?
     var onPositionDragging: ((UUID, CGPoint) -> Void)?
     var onPositionBegan: ((UUID) -> Void)?
@@ -2141,6 +2164,15 @@ private final class ThoughtBubbleView: UIView, UIContextMenuInteractionDelegate,
         guard let thoughtID, !isEditingInPlace else { return nil }
         let currentlySealed = isSealed
         return UIContextMenuConfiguration(identifier: thoughtID as NSCopying, previewProvider: nil) { [weak self] _ in
+            let duplicateAction = UIAction(
+                title: "Duplicate",
+                image: UIImage(systemName: "plus.square.on.square")
+            ) { [weak self] _ in
+                guard let self else { return }
+                self.didCommitActionInMenu = true
+                self.onDuplicate?(thoughtID)
+            }
+
             let sealTitle = currentlySealed ? "Unseal" : "Seal"
             let sealImage = UIImage(systemName: currentlySealed ? "lock.open" : "lock")
             let sealAction = UIAction(title: sealTitle, image: sealImage) { [weak self] _ in
@@ -2163,7 +2195,7 @@ private final class ThoughtBubbleView: UIView, UIContextMenuInteractionDelegate,
                 self.onDelete?(thoughtID)
             }
 
-            return UIMenu(children: [sealAction, deleteAction])
+            return UIMenu(children: [duplicateAction, sealAction, deleteAction])
         }
     }
 
