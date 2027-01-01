@@ -2163,7 +2163,20 @@ private final class ThoughtBubbleView: UIView, UIContextMenuInteractionDelegate,
     ) -> UIContextMenuConfiguration? {
         guard let thoughtID, !isEditingInPlace else { return nil }
         let currentlySealed = isSealed
+        let textToCopy = isEditingInPlace ? textView.text : (label.text ?? "")
         return UIContextMenuConfiguration(identifier: thoughtID as NSCopying, previewProvider: nil) { [weak self] _ in
+            let copyAction = UIAction(
+                title: "Copy",
+                image: UIImage(systemName: "doc.on.doc")
+            ) { [weak self] _ in
+                guard let self else { return }
+                UIPasteboard.general.string = textToCopy
+                self.didCommitActionInMenu = true
+                if !self.isSealed {
+                    self.setStrokeEndImmediate(0.0)
+                }
+            }
+
             let duplicateAction = UIAction(
                 title: "Duplicate",
                 image: UIImage(systemName: "plus.square.on.square")
@@ -2195,7 +2208,7 @@ private final class ThoughtBubbleView: UIView, UIContextMenuInteractionDelegate,
                 self.onDelete?(thoughtID)
             }
 
-            return UIMenu(children: [duplicateAction, sealAction, deleteAction])
+            return UIMenu(children: [copyAction, duplicateAction, sealAction, deleteAction])
         }
     }
 
