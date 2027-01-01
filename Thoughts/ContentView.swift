@@ -1439,20 +1439,13 @@ private struct ZoomableCanvasView: UIViewRepresentable {
                 return
             }
 
-            let nearest = parent.thoughts
-                .filter { $0.id != draggedID }
-                .min { a, b in
-                    hypot(a.position.x - center.x, a.position.y - center.y) <
-                    hypot(b.position.x - center.x, b.position.y - center.y)
-                }
-
-            guard let target = nearest else {
-                clearProximityLinkLine()
-                return
+            let nearbyTargets = parent.thoughts.compactMap { target -> (thought: Thought, distance: CGFloat)? in
+                guard target.id != draggedID else { return nil }
+                let distance = hypot(target.position.x - center.x, target.position.y - center.y)
+                return distance <= groupDistanceThreshold ? (target, distance) : nil
             }
 
-            let distance = hypot(target.position.x - center.x, target.position.y - center.y)
-            guard distance <= groupDistanceThreshold else {
+            guard !nearbyTargets.isEmpty else {
                 clearProximityLinkLine()
                 return
             }
@@ -1475,16 +1468,22 @@ private struct ZoomableCanvasView: UIViewRepresentable {
             }
 
             let path = UIBezierPath()
-            path.move(to: center)
-            path.addLine(to: target.position)
+            var strongestProximity: CGFloat = 0
+
+            for (target, distance) in nearbyTargets {
+                path.move(to: center)
+                path.addLine(to: target.position)
+
+                let proximityStrength = 1.0 - (distance / max(1, groupDistanceThreshold))
+                strongestProximity = max(strongestProximity, proximityStrength)
+            }
 
             let labelColor = UIColor.label.resolvedColor(with: containerView.traitCollection)
-            let proximityStrength = 1.0 - (distance / max(1, groupDistanceThreshold))
 
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             layer.contentsScale = rasterScale
-            layer.strokeColor = labelColor.withAlphaComponent(0.18 + 0.32 * proximityStrength).cgColor
+            layer.strokeColor = labelColor.withAlphaComponent(0.18 + 0.32 * strongestProximity).cgColor
             layer.lineWidth = max(1.2, 2.0 / max(0.35, min(activeZoom, 2.0)))
             layer.path = path.cgPath
             CATransaction.commit()
