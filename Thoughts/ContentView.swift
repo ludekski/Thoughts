@@ -1047,6 +1047,7 @@ private struct ZoomableCanvasView: UIViewRepresentable {
         private var activeCircleDragGroupID: UUID?
         private var circleDragStartLocation: CGPoint = .zero
         private var circleDragStartCenters: [UUID: CGPoint] = [:]
+        private var proximityLinkLayer: CAShapeLayer?
         private var resetAnimation: ResetAnimation?
         private var activeEditingID: UUID?
         private var latestKeyboardFrameInScreen: CGRect?
@@ -1081,6 +1082,7 @@ private struct ZoomableCanvasView: UIViewRepresentable {
             resetAnimation = nil
             userHasInteracted = true
             needsInitialCenter = false
+            clearProximityLinkLine()
         }
 
         func scrollViewWillBeginZooming(_ scrollView: UIScrollView, with view: UIView?) {
@@ -1088,6 +1090,7 @@ private struct ZoomableCanvasView: UIViewRepresentable {
             resetAnimation = nil
             userHasInteracted = true
             needsInitialCenter = false
+            clearProximityLinkLine()
         }
 
         func scrollViewDidScroll(_ scrollView: UIScrollView) {
@@ -1430,6 +1433,68 @@ private struct ZoomableCanvasView: UIViewRepresentable {
             }
         }
 
+        private func updateProximityLinkLine(forDraggedID draggedID: UUID, center: CGPoint) {
+            guard !parent.isGroupingMode, let containerView else {
+                clearProximityLinkLine()
+                return
+            }
+
+            let nearest = parent.thoughts
+                .filter { $0.id != draggedID }
+                .min { a, b in
+                    hypot(a.position.x - center.x, a.position.y - center.y) <
+                    hypot(b.position.x - center.x, b.position.y - center.y)
+                }
+
+            guard let target = nearest else {
+                clearProximityLinkLine()
+                return
+            }
+
+            let distance = hypot(target.position.x - center.x, target.position.y - center.y)
+            guard distance <= groupDistanceThreshold else {
+                clearProximityLinkLine()
+                return
+            }
+
+            let activeZoom = scrollView?.zoomScale ?? currentZoomScale
+            let screenScale = scrollView.map(effectiveScreenScale(for:)) ?? 1.0
+            let rasterScale = max(1.0, activeZoom * screenScale)
+
+            let layer: CAShapeLayer
+            if let existing = proximityLinkLayer {
+                layer = existing
+            } else {
+                let created = CAShapeLayer()
+                created.fillColor = UIColor.clear.cgColor
+                created.lineCap = .round
+                created.lineDashPattern = [6, 6]
+                containerView.layer.insertSublayer(created, at: 0)
+                proximityLinkLayer = created
+                layer = created
+            }
+
+            let path = UIBezierPath()
+            path.move(to: center)
+            path.addLine(to: target.position)
+
+            let labelColor = UIColor.label.resolvedColor(with: containerView.traitCollection)
+            let proximityStrength = 1.0 - (distance / max(1, groupDistanceThreshold))
+
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer.contentsScale = rasterScale
+            layer.strokeColor = labelColor.withAlphaComponent(0.18 + 0.32 * proximityStrength).cgColor
+            layer.lineWidth = max(1.2, 2.0 / max(0.35, min(activeZoom, 2.0)))
+            layer.path = path.cgPath
+            CATransaction.commit()
+        }
+
+        private func clearProximityLinkLine() {
+            proximityLinkLayer?.removeFromSuperlayer()
+            proximityLinkLayer = nil
+        }
+
         private func handleBubbleDragBegan(id: UUID) {
             groupDragAnchorID = id
             groupDragStartCenters.removeAll()
@@ -1455,10 +1520,15 @@ private struct ZoomableCanvasView: UIViewRepresentable {
                 if isFinal {
                     groupDragAnchorID = nil
                     groupDragStartCenters.removeAll()
+                    clearProximityLinkLine()
                     updateGroupOutlines(isGroupingMode: parent.isGroupingMode)
+                } else {
+                    updateProximityLinkLine(forDraggedID: id, center: newCenter)
                 }
                 return
             }
+
+            clearProximityLinkLine()
 
             // Move co-members together when dragging a grouped bubble from its snapshot.
             if groupDragAnchorID == id,
@@ -1822,6 +1892,9 @@ private struct ZoomableCanvasView: UIViewRepresentable {
                 rasterScale: rasterScale,
                 zoomScale: activeZoomScale
             )
+            if isGroupingMode {
+                clearProximityLinkLine()
+            }
         }
     }
 }
