@@ -1092,9 +1092,10 @@ private struct ZoomableCanvasView: UIViewRepresentable {
         private var circleDragStartLocation: CGPoint = .zero
         private var circleDragStartCenters: [UUID: CGPoint] = [:]
         private var proximityLinkLayer: CAShapeLayer?
-        private let proximityAppearGenerator = UIImpactFeedbackGenerator(style: .rigid)
+        private let proximityConnectGenerator = UIImpactFeedbackGenerator(style: .rigid)
+        private let proximityDisconnectGenerator = UIImpactFeedbackGenerator(style: .soft)
         private let proximitySliderGenerator = UISelectionFeedbackGenerator()
-        private var isProximityLineVisible = false
+        private var connectedProximityIDs: Set<UUID> = []
         private var lastProximityOpacityStep: Int?
         private var resetAnimation: ResetAnimation?
         private var activeEditingID: UUID?
@@ -1506,16 +1507,45 @@ private struct ZoomableCanvasView: UIViewRepresentable {
                 return
             }
 
-            let nearbyTargets = parent.thoughts.compactMap { target -> (thought: Thought, gap: CGFloat)? in
+            // Hysteresis band: connect at <= threshold, stay attached until > threshold + 8.
+            let hysteresisBand: CGFloat = 8
+            let candidates = parent.thoughts.compactMap { target -> (thought: Thought, gap: CGFloat)? in
                 guard target.id != draggedID else { return nil }
                 let gap = edgeDistance(from: draggedID, centerA: center, to: target.id, centerB: target.position)
-                return gap <= groupEdgeDistanceThreshold ? (target, gap) : nil
+                return gap <= groupEdgeDistanceThreshold + hysteresisBand ? (target, gap) : nil
             }
 
-            guard !nearbyTargets.isEmpty else {
+            let activeTargets = candidates.filter { pair in
+                pair.gap <= groupEdgeDistanceThreshold || connectedProximityIDs.contains(pair.thought.id)
+            }
+
+            guard !activeTargets.isEmpty else {
+                if !connectedProximityIDs.isEmpty {
+                    let intensity = min(0.85, 0.55 + 0.15 * CGFloat(connectedProximityIDs.count - 1))
+                    proximityDisconnectGenerator.impactOccurred(intensity: intensity)
+                }
                 clearProximityLinkLine()
                 return
             }
+
+            let currentIDs = Set(activeTargets.map(\.thought.id))
+            let newlyConnected = currentIDs.subtracting(connectedProximityIDs)
+            let newlyDisconnected = connectedProximityIDs.subtracting(currentIDs)
+
+            if !newlyConnected.isEmpty {
+                let intensity = min(1.0, 0.75 + 0.15 * CGFloat(newlyConnected.count - 1))
+                proximityConnectGenerator.impactOccurred(intensity: intensity)
+                proximityConnectGenerator.prepare()
+                proximitySliderGenerator.prepare()
+            }
+
+            if !newlyDisconnected.isEmpty {
+                let intensity = min(0.85, 0.55 + 0.15 * CGFloat(newlyDisconnected.count - 1))
+                proximityDisconnectGenerator.impactOccurred(intensity: intensity)
+                proximityDisconnectGenerator.prepare()
+            }
+
+            connectedProximityIDs = currentIDs
 
             let activeZoom = scrollView?.zoomScale ?? currentZoomScale
             let screenScale = scrollView.map(effectiveScreenScale(for:)) ?? 1.0
@@ -1537,29 +1567,25 @@ private struct ZoomableCanvasView: UIViewRepresentable {
             let path = UIBezierPath()
             var strongestProximity: CGFloat = 0
 
-            for (target, gap) in nearbyTargets {
+            for (target, gap) in activeTargets {
                 path.move(to: center)
                 path.addLine(to: target.position)
 
-                let proximityStrength = 1.0 - (gap / max(1, groupEdgeDistanceThreshold))
+                let proximityStrength = max(0, 1.0 - (gap / max(1, groupEdgeDistanceThreshold)))
                 strongestProximity = max(strongestProximity, proximityStrength)
             }
 
             let labelColor = UIColor.label.resolvedColor(with: containerView.traitCollection)
             let opacity = 0.18 + 0.32 * strongestProximity
-            let step = Int((strongestProximity * 8.0).rounded())
+            let step = Int((strongestProximity * 10.0).rounded())
 
-            if !isProximityLineVisible {
-                isProximityLineVisible = true
-                lastProximityOpacityStep = step
-                proximityAppearGenerator.impactOccurred(intensity: 1.0)
-                proximityAppearGenerator.prepare()
-                proximitySliderGenerator.prepare()
-            } else if lastProximityOpacityStep != step {
-                lastProximityOpacityStep = step
-                proximitySliderGenerator.selectionChanged()
-                proximitySliderGenerator.prepare()
+            if newlyConnected.isEmpty && newlyDisconnected.isEmpty {
+                if let previousStep = lastProximityOpacityStep, previousStep != step {
+                    proximitySliderGenerator.selectionChanged()
+                    proximitySliderGenerator.prepare()
+                }
             }
+            lastProximityOpacityStep = step
 
             CATransaction.begin()
             CATransaction.setDisableActions(true)
@@ -1573,7 +1599,7 @@ private struct ZoomableCanvasView: UIViewRepresentable {
         private func clearProximityLinkLine() {
             proximityLinkLayer?.removeFromSuperlayer()
             proximityLinkLayer = nil
-            isProximityLineVisible = false
+            connectedProximityIDs.removeAll()
             lastProximityOpacityStep = nil
         }
 
@@ -1582,7 +1608,8 @@ private struct ZoomableCanvasView: UIViewRepresentable {
             groupDragStartCenters.removeAll()
 
             if !parent.isGroupingMode {
-                proximityAppearGenerator.prepare()
+                proximityConnectGenerator.prepare()
+                proximityDisconnectGenerator.prepare()
                 proximitySliderGenerator.prepare()
             }
 
